@@ -18,8 +18,11 @@ jobs:
           node-version-file: .nvmrc
       - run: npm install
       - run: npm run build
+        env:
+          NODE_ENV: production
       - run: npm run release
         env:
+          NODE_ENV: production
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Get version from tag
         id: version

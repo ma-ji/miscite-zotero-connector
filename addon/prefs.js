@@ -8,4 +8,6 @@ pref("itemKeyMap", "{}");
 pref("collectionKeyMap", "{}");
 pref("fileKeyMap", "{}");
 pref("deleteQueue", "[]");
+pref("retryPullIds", "[]");
+pref("retryPushKeys", "[]");
 pref("showSyncNotifications", true);

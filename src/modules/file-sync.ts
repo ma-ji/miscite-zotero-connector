@@ -54,7 +54,7 @@ async function _getLocalAttachments(
   const result: LocalAttachmentInfo[] = [];
   for (const attId of zoteroItem.getAttachments()) {
     const att = Zotero.Items.get(attId);
-    if (!att || !att.isAttachment()) continue;
+    if (!att || !att.isAttachment() || att.deleted) continue;
 
     let filename = "";
     let fp: string | null;
@@ -84,6 +84,16 @@ async function _getLocalAttachments(
   return result;
 }
 
+export interface PullFilesResult {
+  downloaded: number;
+  errors: number;
+}
+
+export interface PushFilesResult {
+  uploaded: number;
+  errors: number;
+}
+
 /**
  * Sync files from miscite to Zotero for a given item.
  * Downloads missing files and attaches them to the Zotero parent item.
@@ -93,11 +103,12 @@ export async function pullFiles(
   misciteItemId: number,
   zoteroItem: Zotero.Item,
   libraryID: number,
-): Promise<number> {
+): Promise<PullFilesResult> {
   const fileKeyMap = getKeyMap("fileKeyMap");
   const response = await api.listItemFiles(misciteItemId);
   const remoteFiles = response.data;
   let downloaded = 0;
+  let errors = 0;
 
   // Clean up stale fileKeyMap entries: if a file was deleted on the
   // server, its map key still exists in fileKeyMap pointing to a local
@@ -196,6 +207,7 @@ export async function pullFiles(
               ` expected ${rf.sha256}, got ${dlHash}` +
               ` — skipping import, will retry next sync`,
           );
+          errors++;
           continue;
         }
       }
@@ -222,14 +234,18 @@ export async function pullFiles(
         };
         if (info.sha256) localByHash.set(info.sha256, info);
         localByName.set(rf.filename, info);
+      } else {
+        log(`Failed to import downloaded file ${rf.id} (${rf.filename})`);
+        errors++;
       }
     } catch (err) {
       log(`Failed to download file ${rf.id}: ${err}`);
+      errors++;
     }
   }
 
   setKeyMap("fileKeyMap", fileKeyMap);
-  return downloaded;
+  return { downloaded, errors };
 }
 
 /**
@@ -239,7 +255,7 @@ export async function pushFiles(
   api: MisciteApiClient,
   misciteItemId: number,
   zoteroItem: Zotero.Item,
-): Promise<number> {
+): Promise<PushFilesResult> {
   const fileKeyMap = getKeyMap("fileKeyMap");
 
   // Build reverse map: zotero_key -> miscite map key
@@ -249,14 +265,35 @@ export async function pushFiles(
   }
 
   let uploaded = 0;
+  let errors = 0;
+
+  // Hashing every local attachment is expensive. If there are no local
+  // attachments or every non-deleted local attachment is already mapped
+  // (its key is in reverseMap), there is nothing to upload or re-link,
+  // so skip listing remote files and hashing entirely.
+  const localAttKeys: string[] = [];
+  for (const attId of zoteroItem.getAttachments()) {
+    const att = Zotero.Items.get(attId);
+    if (att?.isAttachment() && !att.deleted && att.key) {
+      localAttKeys.push(att.key);
+    }
+  }
+  const allLocalMapped =
+    localAttKeys.length === 0 || localAttKeys.every((k) => reverseMap[k]);
+  if (allLocalMapped) {
+    setKeyMap("fileKeyMap", fileKeyMap);
+    return { uploaded, errors };
+  }
 
   // Fetch existing remote files for dedup by hash and filename
   let remoteFiles: MisciteFile[] = [];
   try {
     const resp = await api.listItemFiles(misciteItemId);
     remoteFiles = resp.data;
-  } catch {
-    // If we can't list remote files, proceed without dedup
+  } catch (err) {
+    // If we can't list remote files, proceed without client-side dedup
+    // (the server still deduplicates uploads by SHA256).
+    log(`Failed to list remote files for item ${misciteItemId}: ${err}`);
   }
 
   const remoteByHash = new Map<string, MisciteFile>();
@@ -264,22 +301,6 @@ export async function pushFiles(
   for (const rf of remoteFiles) {
     if (rf.sha256) remoteByHash.set(rf.sha256, rf);
     remoteByName.set(rf.filename, rf);
-  }
-
-  // Hashing every local attachment is expensive. If every local attachment
-  // is already mapped (its key is in reverseMap) there is nothing to upload
-  // and nothing to re-link, so skip _getLocalAttachments (and its hashing)
-  // entirely. We derive the local keys cheaply from getAttachments().
-  const localAttKeys: string[] = [];
-  for (const attId of zoteroItem.getAttachments()) {
-    const att = Zotero.Items.get(attId);
-    if (att?.isAttachment() && att.key) localAttKeys.push(att.key);
-  }
-  const allLocalMapped =
-    localAttKeys.length > 0 && localAttKeys.every((k) => reverseMap[k]);
-  if (allLocalMapped) {
-    setKeyMap("fileKeyMap", fileKeyMap);
-    return uploaded;
   }
 
   // Re-establish mappings for any unlinked remote files
@@ -395,14 +416,18 @@ export async function pushFiles(
             log(`Failed to delete stale remote file m${stale.id}: ${delErr}`);
           }
         }
+      } else {
+        log(`Upload response missing file metadata for ${la.key}`);
+        errors++;
       }
     } catch (err) {
       log(`Failed to push file ${la.key}: ${err}`);
+      errors++;
     }
   }
 
   setKeyMap("fileKeyMap", fileKeyMap);
-  return uploaded;
+  return { uploaded, errors };
 }
 
 async function _importAttachment(

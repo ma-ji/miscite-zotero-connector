@@ -17,6 +17,8 @@ declare namespace _ZoteroTypes {
       "collectionKeyMap": string;
       "fileKeyMap": string;
       "deleteQueue": string;
+      "retryPullIds": string;
+      "retryPushKeys": string;
       "showSyncNotifications": boolean;
     };
   }

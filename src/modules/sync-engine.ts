@@ -3,6 +3,7 @@
  */
 import {
   MisciteApiClient,
+  extractHttpStatus,
   type MisciteCollection,
   type MisciteItem,
 } from "./miscite-api";
@@ -19,7 +20,12 @@ import {
   getKeyMap,
   setKeyMap,
   getDeleteQueue,
+  getRetryPullIds,
+  setRetryPullIds,
+  getRetryPushKeys,
+  setRetryPushKeys,
   setSuppressDeleteNotifier,
+  type KeyMap,
 } from "./sync-state";
 import { log } from "./utils";
 
@@ -42,18 +48,68 @@ export interface SyncResult {
   errors: number;
 }
 
+function parseDateSafe(raw: string | undefined): Date {
+  const parsed = raw ? new Date(raw) : new Date(0);
+  return isNaN(parsed.getTime()) ? new Date(0) : parsed;
+}
+
+/**
+ * Compute the effective local modification date of a Zotero item as
+ * max(zItem.dateModified, childAttachment.dateModified for all non-deleted
+ * child attachments). Adding or modifying a child attachment in Zotero does
+ * not always bump the parent item's dateModified.
+ */
+export function getEffectiveModifiedDate(zItem: Zotero.Item): Date {
+  let maxDate = parseDateSafe(
+    (zItem as { dateModified?: string }).dateModified,
+  );
+  const attIds =
+    typeof zItem.getAttachments === "function" ? zItem.getAttachments() : [];
+  for (const attId of attIds) {
+    const att = Zotero.Items.get(attId);
+    if (!att || att.deleted) continue;
+    const attDate = parseDateSafe(
+      (att as { dateModified?: string }).dateModified,
+    );
+    if (attDate > maxDate) {
+      maxDate = attDate;
+    }
+  }
+  return maxDate;
+}
+
+async function hasUnmappedLocalAttachment(
+  zItem: Zotero.Item,
+  mappedFileKeys: Set<string>,
+): Promise<boolean> {
+  const attIds =
+    typeof zItem.getAttachments === "function" ? zItem.getAttachments() : [];
+  for (const attId of attIds) {
+    const att = Zotero.Items.get(attId);
+    if (!att || !att.isAttachment() || att.deleted) continue;
+    if (mappedFileKeys.has(att.key)) continue;
+    try {
+      const fp = await att.getFilePathAsync();
+      if (fp) return true;
+    } catch {
+      // File may not exist on disk
+    }
+  }
+  return false;
+}
+
 export class SyncEngine {
   // Per-sync-cycle caches (cleared at start of each sync)
   private _managedColIds: Set<number> | null = null;
   private _unfiledColId: number | null = null;
   private _reverseColMap: Map<number, string> | null = null;
 
-  async sync(): Promise<SyncResult> {
+  async sync(apiOverride?: MisciteApiClient): Promise<SyncResult> {
     // Reset per-cycle caches
     this._managedColIds = null;
     this._unfiledColId = null;
     this._reverseColMap = null;
-    const api = new MisciteApiClient();
+    const api = apiOverride ?? new MisciteApiClient();
 
     // Verify connection first
     log("Testing API connection...");
@@ -69,7 +125,7 @@ export class SyncEngine {
     // Client-local watermark for the push gate. lastSyncTime is the SERVER
     // clock (used for the pull cursor); comparing local dateModified against
     // it would miss/re-push items under clock skew. Capture our own clock
-    // BEFORE any work and persist it only after a fully successful sync.
+    // BEFORE any work and persist it only after a fully successful push.
     const cycleStart = new Date();
 
     const result: SyncResult = {
@@ -82,10 +138,16 @@ export class SyncEngine {
     try {
       // Phase 1: Pull collections from miscite
       log("Phase 1: Pulling collections...");
-      await this._pullCollections(api, libraryID, lastSync);
+      const pullCollectionsResult = await this._pullCollections(
+        api,
+        libraryID,
+        lastSync,
+      );
+      result.errors += pullCollectionsResult.errors;
 
-      // Phase 1b: Push locally-created collections to miscite
-      await this._pushCollections(api, libraryID, lastSync);
+      // Phase 1b: Push locally-created/renamed collections to miscite
+      const pushCollectionsResult = await this._pushCollections(api, libraryID);
+      result.errors += pushCollectionsResult.errors;
 
       // Phase 2: Pull items from miscite -> Zotero
       log("Phase 2: Pulling items...");
@@ -93,9 +155,10 @@ export class SyncEngine {
       result.created += pullResult.created;
       result.updated += pullResult.updated;
       result.deleted += pullResult.deleted;
+      result.errors += pullResult.errors;
       log(
         `Pull: ${pullResult.created} created, ${pullResult.updated} updated` +
-          `, ${pullResult.deleted} deleted`,
+          `, ${pullResult.deleted} deleted, ${pullResult.errors} errors`,
       );
 
       // Phase 3: Push items from Zotero -> miscite
@@ -109,20 +172,45 @@ export class SyncEngine {
       );
       result.created += pushResult.created;
       result.updated += pushResult.updated;
-      log(`Push: ${pushResult.created} created, ${pushResult.updated} updated`);
+      result.errors += pushResult.errors;
+      log(
+        `Push: ${pushResult.created} created, ${pushResult.updated} updated` +
+          `, ${pushResult.errors} errors`,
+      );
 
       // Phase 4: Process delete queue
       log("Phase 4: Processing deletes...");
       const deleteResult = await this._processDeletes(api, libraryID);
-      result.deleted += deleteResult;
-      log(`Deletes: ${deleteResult}`);
+      result.deleted += deleteResult.deleted;
+      result.errors += deleteResult.errors;
+      log(
+        `Deletes: ${deleteResult.deleted} deleted` +
+          `, ${deleteResult.errors} errors`,
+      );
 
       // Save server time from pull response (drives the pull cursor only)
-      if (pullResult.serverTime) {
+      // ONLY when pull collections AND pull items completed cleanly.
+      const pullErrors = pullCollectionsResult.errors + pullResult.errors;
+      if (pullResult.serverTime && pullErrors === 0) {
         setPref("lastSyncTime", pullResult.serverTime);
+      } else if (pullErrors > 0) {
+        log(
+          `WARNING: Holding back lastSyncTime watermark due to ${pullErrors}` +
+            ` pull error(s); failed items will be retried on next sync`,
+        );
       }
-      // Persist the client-local push watermark only on full success.
-      setPref("pushWatermark", cycleStart.toISOString());
+
+      // Persist the client-local push watermark ONLY when push collections
+      // AND push items completed cleanly.
+      const pushErrors = pushCollectionsResult.errors + pushResult.errors;
+      if (pushErrors === 0) {
+        setPref("pushWatermark", cycleStart.toISOString());
+      } else {
+        log(
+          `WARNING: Holding back pushWatermark due to ${pushErrors}` +
+            ` push error(s); failed items will be retried on next sync`,
+        );
+      }
     } catch (err) {
       result.errors++;
       throw err;
@@ -135,10 +223,11 @@ export class SyncEngine {
     api: MisciteApiClient,
     libraryID: number,
     _since: string,
-  ): Promise<void> {
+  ): Promise<{ errors: number }> {
     // Always fetch ALL collections (ignore `since`) so we can detect
     // server-side deletions.  The collection list is small so this is
     // cheap.
+    let errors = 0;
     const response = await api.listCollections();
     const collectionKeyMap = getKeyMap("collectionKeyMap");
     const rootColId = await getRootCollectionID();
@@ -193,6 +282,7 @@ export class SyncEngine {
           }
         } catch (err) {
           log(`Failed to check/rename collection ${mapKey}: ${err}`);
+          errors++;
         }
         if (collectionKeyMap[mapKey]) continue; // still mapped, skip creation
       }
@@ -209,6 +299,7 @@ export class SyncEngine {
         }
       } catch (err) {
         log(`Failed to create collection "${mc.name}": ${err}`);
+        errors++;
       }
     }
 
@@ -251,6 +342,7 @@ export class SyncEngine {
           }
         } catch (err) {
           log(`Failed to delete local collection ${localColId}: ${err}`);
+          errors++;
         }
         if (erased) {
           delete collectionKeyMap[mapKey];
@@ -261,6 +353,7 @@ export class SyncEngine {
     }
 
     setKeyMap("collectionKeyMap", collectionKeyMap);
+    return { errors };
   }
 
   /**
@@ -270,15 +363,18 @@ export class SyncEngine {
    */
   private async _pushCollections(
     api: MisciteApiClient,
-    libraryID: number,
-    since: string,
-  ): Promise<void> {
+    _libraryID: number,
+  ): Promise<{ errors: number }> {
+    let errors = 0;
     const rootColId = await getRootCollectionID();
     const rootCol = rootColId ? Zotero.Collections.get(rootColId) : null;
-    if (!rootCol) return;
+    if (!rootCol) return { errors };
 
     const collectionKeyMap = getKeyMap("collectionKeyMap");
-    const sinceDate = since ? new Date(since) : new Date(0);
+    // Compare local collection dateModified against the CLIENT-LOCAL
+    // pushWatermark (never server lastSyncTime) to avoid clock-skew bugs.
+    const pushWatermark = (getPref("pushWatermark") as string) || "";
+    const sinceDate = pushWatermark ? new Date(pushWatermark) : new Date(0);
     let remoteCollections: Map<string, MisciteCollection> | null = null;
 
     // Build reverse map: local Zotero collection ID → miscite map key
@@ -287,7 +383,7 @@ export class SyncEngine {
     );
 
     // Push local renames/moves for already-mapped collections when the
-    // local nested path is newer than the last successful sync.
+    // local nested path is newer than the client-local push watermark.
     for (const [mapKey, localId] of Object.entries(collectionKeyMap)) {
       if (!mapKey.startsWith("m")) continue;
       const col = Zotero.Collections.get(localId as number);
@@ -314,6 +410,7 @@ export class SyncEngine {
         log(`Pushed collection path "${localPath}" -> ${mapKey}`);
       } catch (err) {
         log(`Failed to update collection ${mapKey}: ${err}`);
+        errors++;
       }
     }
 
@@ -339,6 +436,7 @@ export class SyncEngine {
         log(`Pushed new collection "${localPath}" -> m${newCol.id}`);
       } catch (err) {
         log(`Failed to push collection "${col.name}": ${err}`);
+        errors++;
       }
     }
 
@@ -348,6 +446,8 @@ export class SyncEngine {
       this._managedColIds = null;
       this._reverseColMap = null;
     }
+
+    return { errors };
   }
 
   private _parseCollectionPath(path: string): string[] {
@@ -492,6 +592,108 @@ export class SyncEngine {
     return col.id;
   }
 
+  private async _pullSingleItem(
+    api: MisciteApiClient,
+    mi: MisciteItem,
+    libraryID: number,
+    itemKeyMap: KeyMap,
+    claimedKeys: Set<string>,
+    pulledKeys: Set<string>,
+  ): Promise<{ created: number; updated: number; fileErrors: number }> {
+    let created = 0;
+    let updated = 0;
+    let fileErrors = 0;
+
+    const mapKey = `m${mi.id}`;
+    const existingKey = itemKeyMap[mapKey] as string | undefined;
+
+    if (existingKey) {
+      // Update existing Zotero item
+      claimedKeys.add(existingKey);
+      const zItem = Zotero.Items.getByLibraryAndKey(libraryID, existingKey);
+      if (zItem && zItem.deleted) {
+        log(`Skipping trashed item "${mi.title}" (${existingKey})`);
+        return { created, updated, fileErrors };
+      }
+      if (zItem) {
+        const serverDate = new Date(mi.updated_at);
+        const zoteroDate = new Date(zItem.dateModified);
+        if (serverDate > zoteroDate) {
+          await this._updateZoteroItem(zItem, mi);
+          updated++;
+          pulledKeys.add(existingKey);
+        }
+        // Always pull files — server may have new files (e.g.
+        // auto-downloaded PDFs) without updating item metadata.
+        // pullFiles deduplicates via fileKeyMap + SHA256.
+        const fileRes = await pullFiles(api, mi.id, zItem, libraryID);
+        fileErrors += fileRes.errors;
+      }
+    } else {
+      // Check for existing duplicate by DOI or title
+      const existing = await this._findExistingItem(mi, libraryID);
+      if (existing && !claimedKeys.has(existing.key)) {
+        // Link to the existing item instead of creating a duplicate.
+        // The claimedKeys guard prevents two server items with the
+        // same title+year from both mapping to the same local item.
+        itemKeyMap[mapKey] = existing.key;
+        claimedKeys.add(existing.key);
+        log(
+          `Linked miscite item ${mi.id} to existing` +
+            ` Zotero item "${mi.title}" (${existing.key})`,
+        );
+
+        const serverDate = new Date(mi.updated_at);
+        const zoteroDate = new Date(existing.dateModified);
+        if (serverDate > zoteroDate) {
+          await this._updateZoteroItem(existing, mi);
+          updated++;
+          pulledKeys.add(existing.key);
+        }
+
+        // Add to miscite root collection if not already there
+        const rootColId = await getRootCollectionID();
+        if (rootColId) {
+          const rootCol = Zotero.Collections.get(rootColId);
+          if (rootCol && !rootCol.hasItem(existing.id)) {
+            rootCol.addItem(existing.id);
+            await rootCol.saveTx();
+          }
+        }
+
+        // Pull server files for the linked item
+        const fileRes = await pullFiles(api, mi.id, existing, libraryID);
+        fileErrors += fileRes.errors;
+      } else {
+        // Create new Zotero item
+        const zItem = await this._createZoteroItem(mi, libraryID);
+        if (zItem) {
+          itemKeyMap[mapKey] = zItem.key;
+          claimedKeys.add(zItem.key);
+          pulledKeys.add(zItem.key);
+          created++;
+
+          // Sync files for new item
+          const fileRes = await pullFiles(api, mi.id, zItem, libraryID);
+          fileErrors += fileRes.errors;
+        }
+      }
+    }
+
+    // Sync collection memberships for EVERY mapped item — not just
+    // ones whose metadata the server won. Gating on serverWon caused
+    // server-side membership changes to be dropped when local metadata
+    // was newer, and the subsequent push then overwrote them. Pull runs
+    // before push and mutates local memberships, so push carries the
+    // merged set forward.
+    const mappedKey = itemKeyMap[mapKey] as string | undefined;
+    if (mappedKey) {
+      await this._syncItemCollections(mi, mappedKey, libraryID);
+    }
+
+    return { created, updated, fileErrors };
+  }
+
   private async _pullItems(
     api: MisciteApiClient,
     libraryID: number,
@@ -500,13 +702,17 @@ export class SyncEngine {
     created: number;
     updated: number;
     deleted: number;
+    errors: number;
     pulledKeys: Set<string>;
     serverTime: string;
   }> {
     let created = 0;
     let updated = 0;
     let deleted = 0;
+    let errors = 0;
     const pulledKeys = new Set<string>();
+    const failedPullIds = new Set<number>();
+    const processedServerIds = new Set<number>();
     let serverTime = "";
     let hasMore = true;
     let cursor: string | undefined = undefined;
@@ -531,95 +737,26 @@ export class SyncEngine {
       );
 
       for (const mi of response.data) {
+        processedServerIds.add(mi.id);
         try {
-          const mapKey = `m${mi.id}`;
-          const existingKey = itemKeyMap[mapKey] as string | undefined;
-
-          if (existingKey) {
-            // Update existing Zotero item
-            claimedKeys.add(existingKey);
-            const zItem = Zotero.Items.getByLibraryAndKey(
-              libraryID,
-              existingKey,
-            );
-            if (zItem && zItem.deleted) {
-              log(`Skipping trashed item "${mi.title}" (${existingKey})`);
-              continue;
-            }
-            if (zItem) {
-              const serverDate = new Date(mi.updated_at);
-              const zoteroDate = new Date(zItem.dateModified);
-              if (serverDate > zoteroDate) {
-                await this._updateZoteroItem(zItem, mi);
-                updated++;
-                pulledKeys.add(existingKey);
-              }
-              // Always pull files — server may have new files (e.g.
-              // auto-downloaded PDFs) without updating item metadata.
-              // pullFiles deduplicates via fileKeyMap + SHA256.
-              await pullFiles(api, mi.id, zItem, libraryID);
-            }
-          } else {
-            // Check for existing duplicate by DOI or title
-            const existing = await this._findExistingItem(mi, libraryID);
-            if (existing && !claimedKeys.has(existing.key)) {
-              // Link to the existing item instead of creating a duplicate.
-              // The claimedKeys guard prevents two server items with the
-              // same title+year from both mapping to the same local item.
-              itemKeyMap[mapKey] = existing.key;
-              claimedKeys.add(existing.key);
-              log(
-                `Linked miscite item ${mi.id} to existing` +
-                  ` Zotero item "${mi.title}" (${existing.key})`,
-              );
-
-              const serverDate = new Date(mi.updated_at);
-              const zoteroDate = new Date(existing.dateModified);
-              if (serverDate > zoteroDate) {
-                await this._updateZoteroItem(existing, mi);
-                updated++;
-                pulledKeys.add(existing.key);
-              }
-
-              // Add to miscite root collection if not already there
-              const rootColId = await getRootCollectionID();
-              if (rootColId) {
-                const rootCol = Zotero.Collections.get(rootColId);
-                if (rootCol && !rootCol.hasItem(existing.id)) {
-                  rootCol.addItem(existing.id);
-                  await rootCol.saveTx();
-                }
-              }
-
-              // Pull server files for the linked item
-              await pullFiles(api, mi.id, existing, libraryID);
-            } else {
-              // Create new Zotero item
-              const zItem = await this._createZoteroItem(mi, libraryID);
-              if (zItem) {
-                itemKeyMap[mapKey] = zItem.key;
-                claimedKeys.add(zItem.key);
-                pulledKeys.add(zItem.key);
-                created++;
-
-                // Sync files for new item
-                await pullFiles(api, mi.id, zItem, libraryID);
-              }
-            }
-          }
-
-          // Sync collection memberships for EVERY mapped item — not just
-          // ones whose metadata the server won. Gating on serverWon caused
-          // server-side membership changes to be dropped when local metadata
-          // was newer, and the subsequent push then overwrote them. Pull runs
-          // before push and mutates local memberships, so push carries the
-          // merged set forward.
-          const mappedKey = itemKeyMap[mapKey] as string | undefined;
-          if (mappedKey) {
-            await this._syncItemCollections(mi, mappedKey, libraryID);
+          const itemRes = await this._pullSingleItem(
+            api,
+            mi,
+            libraryID,
+            itemKeyMap,
+            claimedKeys,
+            pulledKeys,
+          );
+          created += itemRes.created;
+          updated += itemRes.updated;
+          if (itemRes.fileErrors > 0) {
+            errors += itemRes.fileErrors;
+            failedPullIds.add(mi.id);
           }
         } catch (err) {
           log(`Failed to pull item ${mi.id} "${mi.title}": ${err}`);
+          errors++;
+          failedPullIds.add(mi.id);
         }
       }
 
@@ -631,6 +768,43 @@ export class SyncEngine {
       cursor = response.next_cursor ?? undefined;
       firstPage = false;
       if (!hasMore) break;
+    }
+
+    // Retry any previously queued failed pulls that were not already returned
+    // in the incremental listItems response above (and are not server-deleted).
+    const prevRetryPullIds = getRetryPullIds();
+    const deletedIdSet = new Set<number>(deletedItemIds);
+    for (const retryId of prevRetryPullIds) {
+      if (processedServerIds.has(retryId) || deletedIdSet.has(retryId)) {
+        continue;
+      }
+      try {
+        const resp = await api.getItem(retryId);
+        const mi = resp.data;
+        processedServerIds.add(mi.id);
+        const itemRes = await this._pullSingleItem(
+          api,
+          mi,
+          libraryID,
+          itemKeyMap,
+          claimedKeys,
+          pulledKeys,
+        );
+        created += itemRes.created;
+        updated += itemRes.updated;
+        if (itemRes.fileErrors > 0) {
+          errors += itemRes.fileErrors;
+          failedPullIds.add(retryId);
+        }
+      } catch (err) {
+        if (extractHttpStatus(err) === 404) {
+          log(`Retry pull item ${retryId}: already gone (404)`);
+        } else {
+          log(`Failed to retry pull item ${retryId}: ${err}`);
+          errors++;
+          failedPullIds.add(retryId);
+        }
+      }
     }
 
     // Process server-side deletions (tombstones).
@@ -681,6 +855,7 @@ export class SyncEngine {
             }
           } catch (err) {
             log(`Failed to trash item for server item ${deletedId}: ${err}`);
+            errors++;
           }
           if (trashed) {
             delete itemKeyMap[mapKey];
@@ -697,7 +872,8 @@ export class SyncEngine {
     }
 
     setKeyMap("itemKeyMap", itemKeyMap);
-    return { created, updated, deleted, pulledKeys, serverTime };
+    setRetryPullIds(Array.from(failedPullIds));
+    return { created, updated, deleted, errors, pulledKeys, serverTime };
   }
 
   private async _pushItems(
@@ -705,9 +881,10 @@ export class SyncEngine {
     libraryID: number,
     _since: string,
     skipKeys?: Set<string>,
-  ): Promise<{ created: number; updated: number }> {
+  ): Promise<{ created: number; updated: number; errors: number }> {
     let created = 0;
     let updated = 0;
+    let errors = 0;
     const itemKeyMap = getKeyMap("itemKeyMap");
 
     // Build reverse map: zotero_key -> miscite_id
@@ -718,10 +895,20 @@ export class SyncEngine {
       }
     }
 
+    // Build reverse set of mapped local attachment keys so unmapped local
+    // files on disk trigger a push even if parent dateModified did not bump.
+    const fileKeyMap = getKeyMap("fileKeyMap");
+    const mappedFileKeys = new Set<string>(
+      Object.values(fileKeyMap).map((v) => String(v)),
+    );
+
+    const prevRetryPushKeys = new Set<string>(getRetryPushKeys());
+    const failedPushKeys = new Set<string>();
+
     // Get items from root collection and all managed subcollections
     const rootColId = await getRootCollectionID();
     const rootCol = rootColId ? Zotero.Collections.get(rootColId) : null;
-    if (!rootCol) return { created, updated };
+    if (!rootCol) return { created, updated, errors };
 
     const allItemIDs = new Set<number>();
     for (const id of rootCol.getChildItems(true)) allItemIDs.add(id);
@@ -748,14 +935,20 @@ export class SyncEngine {
       // Skip items just pulled/linked from server in this sync cycle
       if (skipKeys?.has(zItem.key)) continue;
 
-      const modified = new Date(zItem.dateModified);
-      if (modified <= sinceDate) continue;
+      const isRetry = prevRetryPushKeys.has(zItem.key);
+      const modified = getEffectiveModifiedDate(zItem);
+      const needsPush =
+        isRetry ||
+        modified > sinceDate ||
+        (await hasUnmappedLocalAttachment(zItem, mappedFileKeys));
+      if (!needsPush) continue;
 
       const misciteId = reverseMap[zItem.key];
       const data = zoteroToMisciteData(zItem);
 
       try {
         let targetMisciteId: number;
+        let fileErrors = 0;
         if (misciteId) {
           // Update existing miscite item if Zotero is newer
           await api.updateItem(misciteId, data);
@@ -763,37 +956,48 @@ export class SyncEngine {
           targetMisciteId = misciteId;
 
           // Push files
-          await pushFiles(api, misciteId, zItem);
+          const fileRes = await pushFiles(api, misciteId, zItem);
+          fileErrors = fileRes.errors;
         } else {
           // Create new miscite item
           const response = await api.createItem(data as MisciteItem);
           const newItem = response.data;
           itemKeyMap[`m${newItem.id}`] = zItem.key;
+          reverseMap[zItem.key] = newItem.id;
           created++;
           targetMisciteId = newItem.id;
 
           // Push files
-          await pushFiles(api, newItem.id, zItem);
+          const fileRes = await pushFiles(api, newItem.id, zItem);
+          fileErrors = fileRes.errors;
         }
 
         // Push collection memberships
         const misciteColIds = this._getItemMisciteCollectionIds(zItem);
         await api.setItemCollections(targetMisciteId, misciteColIds);
+
+        if (fileErrors > 0) {
+          errors += fileErrors;
+          failedPushKeys.add(zItem.key);
+        }
       } catch (err) {
         log(`Failed to push item "${zItem.getField("title")}": ${err}`);
+        errors++;
+        failedPushKeys.add(zItem.key);
       }
     }
 
     setKeyMap("itemKeyMap", itemKeyMap);
-    return { created, updated };
+    setRetryPushKeys(Array.from(failedPushKeys));
+    return { created, updated, errors };
   }
 
   private async _processDeletes(
     api: MisciteApiClient,
     _libraryID: number,
-  ): Promise<number> {
+  ): Promise<{ deleted: number; errors: number }> {
     const deleteQueue = getDeleteQueue();
-    if (deleteQueue.length === 0) return 0;
+    if (deleteQueue.length === 0) return { deleted: 0, errors: 0 };
 
     const itemKeyMap = getKeyMap("itemKeyMap");
     const fileKeyMap = getKeyMap("fileKeyMap");
@@ -839,7 +1043,7 @@ export class SyncEngine {
         }
       } catch (err: any) {
         // Treat 404 as success — the item/collection is already gone
-        const status = err?.status ?? err?.xmlhttp?.status;
+        const status = extractHttpStatus(err);
         if (status === 404) {
           if (entry.type === "item") {
             delete itemKeyMap[entry.id];
@@ -871,7 +1075,7 @@ export class SyncEngine {
     );
     const merged = [...failedEntries, ...surviving];
     setPref("deleteQueue", JSON.stringify(merged));
-    return deleted;
+    return { deleted, errors: failedEntries.length };
   }
 
   /**

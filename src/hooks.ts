@@ -1,6 +1,6 @@
 import { config } from "../package.json";
 import { SyncEngine } from "./modules/sync-engine";
-import { isSuppressDeleteNotifier } from "./modules/sync-state";
+import { handleDeleteNotification } from "./modules/sync-state";
 import { getPref, setPref } from "./utils/prefs";
 import { initLocale, getString } from "./utils/locale";
 import { createZToolkit } from "./utils/ztoolkit";
@@ -37,91 +37,9 @@ async function onStartup() {
         event: string,
         type: string,
         ids: (string | number)[],
-        _extraData: Record<string, unknown>,
+        extraData: Record<string, unknown>,
       ) {
-        if (
-          (event === "delete" || event === "trash") &&
-          (type === "item" || type === "collection") &&
-          !isSuppressDeleteNotifier()
-        ) {
-          // For delete: extraData contains {[id]: {key}} for deleted items.
-          // For trash: item still exists in DB, look up key directly.
-          // For collections: Zotero passes numeric IDs which match our map values.
-          const deleteQueue = JSON.parse(
-            (getPref("deleteQueue") as string) || "[]",
-          );
-          const queued = new Set(
-            deleteQueue.map((entry: { type: string; id: string }) => {
-              return `${entry.type}:${entry.id}`;
-            }),
-          );
-
-          // Build reverse: value -> miscite map key
-          const reverseMap = (
-            prefName: "itemKeyMap" | "collectionKeyMap" | "fileKeyMap",
-          ): Record<string, string> => {
-            const keyMap = JSON.parse((getPref(prefName) as string) || "{}");
-            const reverseByValue: Record<string, string> = {};
-            for (const [mk, v] of Object.entries(keyMap)) {
-              reverseByValue[String(v)] = mk;
-            }
-            return reverseByValue;
-          };
-
-          let changed = false;
-          const enqueue = (queueType: string, matchKey: string): void => {
-            const queueKey = `${queueType}:${matchKey}`;
-            if (queued.has(queueKey)) return;
-            deleteQueue.push({
-              type: queueType,
-              id: matchKey,
-              ts: Date.now(),
-            });
-            queued.add(queueKey);
-            changed = true;
-          };
-
-          for (const id of ids) {
-            if (type === "item") {
-              let zoteroKey: string | undefined;
-              let isAttachment = false;
-              if (event === "delete") {
-                // Notifier gives numeric ID; extraData has the Zotero key
-                const extra = _extraData[String(id)] as
-                  | { key?: string }
-                  | undefined;
-                zoteroKey = extra?.key;
-              } else {
-                // Trash: item still exists, look up directly
-                try {
-                  const zItem = Zotero.Items.get(id as number);
-                  zoteroKey = zItem?.key;
-                  isAttachment = !!zItem?.isAttachment();
-                } catch {
-                  // Item lookup failed
-                }
-              }
-              if (zoteroKey) {
-                const fileMatch = reverseMap("fileKeyMap")[zoteroKey];
-                const itemMatch = reverseMap("itemKeyMap")[zoteroKey];
-                if (fileMatch && (isAttachment || !itemMatch)) {
-                  enqueue("file", fileMatch);
-                } else if (itemMatch) {
-                  enqueue("item", itemMatch);
-                } else if (fileMatch) {
-                  enqueue("file", fileMatch);
-                }
-              }
-            } else {
-              // Collection: numeric ID matches our map values directly
-              const matchKey = reverseMap("collectionKeyMap")[String(id)];
-              if (matchKey) enqueue("collection", matchKey);
-            }
-          }
-          if (changed) {
-            setPref("deleteQueue", JSON.stringify(deleteQueue));
-          }
-        }
+        handleDeleteNotification(event, type, ids, extraData);
       },
     },
     ["item", "collection"],
@@ -252,6 +170,8 @@ async function _resetAndSync(): Promise<void> {
   setPref("collectionKeyMap", "{}");
   setPref("fileKeyMap", "{}");
   setPref("deleteQueue", "[]");
+  setPref("retryPullIds", "[]");
+  setPref("retryPushKeys", "[]");
   await _triggerSync({ forceNotify: true });
 }
 
@@ -271,7 +191,8 @@ async function _triggerSync(
     ztoolkit.log(
       `Sync complete: ${result.created} created, ` +
         `${result.updated} updated, ` +
-        `${result.deleted} deleted`,
+        `${result.deleted} deleted` +
+        (result.errors > 0 ? `, ${result.errors} errors` : ""),
     );
     const notify = opts.forceNotify || getPref("showSyncNotifications");
     if (notify) {

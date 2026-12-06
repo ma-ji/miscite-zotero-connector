@@ -264,15 +264,36 @@ export function zoteroToMisciteData(
     }
   }
 
-  return {
+  // Read non-deleted child notes if available. Only include `notes` in the
+  // returned partial object when at least one non-empty child note exists,
+  // so PUT /items/{id} never blanks server-authored notes.
+  const noteTexts: string[] = [];
+  if (typeof zoteroItem.getNotes === "function") {
+    for (const noteId of zoteroItem.getNotes()) {
+      const noteItem = Zotero.Items.get(noteId);
+      if (!noteItem || noteItem.deleted) continue;
+      const text =
+        typeof noteItem.getNote === "function"
+          ? (noteItem.getNote() || "").trim()
+          : "";
+      if (text) {
+        noteTexts.push(text);
+      }
+    }
+  }
+
+  const result: Partial<MisciteItem> = {
     title: title || "Untitled",
     doi: doi || null,
     authors,
     source_display_name: sourceDisplayName || null,
     publication_year: publicationYear,
     work_type: workType,
-    notes: null,
     abstract: abstractNote || null,
     payload,
   };
+  if (noteTexts.length > 0) {
+    result.notes = noteTexts.join("\n\n");
+  }
+  return result;
 }

@@ -3,6 +3,139 @@
  * Uses Zotero.HTTP.request instead of fetch (not available in sandbox).
  */
 import { getPref } from "../utils/prefs";
+import { log } from "./utils";
+
+export const JSON_REQUEST_TIMEOUT_MS = 30_000;
+export const FILE_REQUEST_TIMEOUT_MS = 120_000;
+
+const DEFAULT_MAX_RETRIES = 3;
+const BASE_BACKOFF_MS = 500;
+const MAX_BACKOFF_MS = 15_000;
+const MAX_RETRY_AFTER_MS = 30_000;
+
+const RETRYABLE_IDEMPOTENT_STATUSES = new Set([429, 502, 503, 504]);
+const RETRYABLE_POST_STATUSES = new Set([429, 503]);
+
+export interface MisciteApiClientOptions {
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+  maxRetries?: number;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    if (
+      typeof Zotero !== "undefined" &&
+      typeof Zotero.setTimeout === "function"
+    ) {
+      Zotero.setTimeout(resolve, ms);
+    } else {
+      const globalSetTimeout = (
+        globalThis as {
+          setTimeout?: (fn: () => void, delay: number) => unknown;
+        }
+      ).setTimeout;
+      if (globalSetTimeout) {
+        globalSetTimeout(resolve, ms);
+      } else {
+        resolve();
+      }
+    }
+  });
+}
+
+export function extractHttpStatus(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const e = err as { status?: unknown; xmlhttp?: { status?: unknown } };
+  if (typeof e.status === "number" && e.status > 0) return e.status;
+  if (typeof e.xmlhttp?.status === "number" && e.xmlhttp.status > 0) {
+    return e.xmlhttp.status;
+  }
+  return null;
+}
+
+function extractRetryAfterHeader(err: unknown): string | null {
+  if (!err || typeof err !== "object") return null;
+  const e = err as {
+    xmlhttp?: { getResponseHeader?: (name: string) => string | null };
+    headers?: Record<string, string | undefined>;
+  };
+  try {
+    const fromXhr = e.xmlhttp?.getResponseHeader?.("Retry-After");
+    if (fromXhr) return fromXhr;
+  } catch {
+    // Ignore header lookup errors
+  }
+  if (e.headers) {
+    for (const [key, value] of Object.entries(e.headers)) {
+      if (key.toLowerCase() === "retry-after" && typeof value === "string") {
+        return value;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse an HTTP Retry-After header (numeric seconds or HTTP-date) into
+ * milliseconds, clamped to [0, MAX_RETRY_AFTER_MS].
+ */
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  nowMs = Date.now(),
+): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const seconds = parseFloat(trimmed);
+    if (!isNaN(seconds) && seconds >= 0) {
+      return Math.min(Math.round(seconds * 1000), MAX_RETRY_AFTER_MS);
+    }
+  }
+
+  const targetMs = Date.parse(trimmed);
+  if (!isNaN(targetMs)) {
+    const delta = Math.max(0, targetMs - nowMs);
+    return Math.min(delta, MAX_RETRY_AFTER_MS);
+  }
+
+  return null;
+}
+
+function isNetworkOrTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as {
+    status?: unknown;
+    name?: unknown;
+    message?: unknown;
+    xmlhttp?: { status?: unknown };
+  };
+  if (e.status === 0 || e.xmlhttp?.status === 0) return true;
+  const text = `${String(e.name ?? "")} ${String(e.message ?? "")}`;
+  return /timeout|timed out|network|offline|abort|econn|enotfound|ehostunreach/i.test(
+    text,
+  );
+}
+
+function isRetryableError(method: string, err: unknown): boolean {
+  const upperMethod = method.toUpperCase();
+  const status = extractHttpStatus(err);
+
+  if (status !== null) {
+    if (upperMethod === "POST") {
+      return RETRYABLE_POST_STATUSES.has(status);
+    }
+    return RETRYABLE_IDEMPOTENT_STATUSES.has(status);
+  }
+
+  // Never retry non-idempotent POST on ambiguous network/timeout failures
+  if (upperMethod === "POST") {
+    return false;
+  }
+  return isNetworkOrTimeoutError(err);
+}
 
 export interface MisciteItem {
   id: number;
@@ -55,16 +188,59 @@ export interface ApiEnvelope<T> {
 export class MisciteApiClient {
   private readonly baseUrl = "https://miscite.review";
   private token: string;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly random: () => number;
+  private readonly maxRetries: number;
 
-  constructor() {
+  constructor(options: MisciteApiClientOptions = {}) {
     this.token = (getPref("apiToken") as string) || "";
+    this.sleep = options.sleep ?? defaultSleep;
+    this.random = options.random ?? Math.random;
+    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  }
+
+  private async _httpRequestWithRetry(
+    method: string,
+    url: string,
+    options: Parameters<typeof Zotero.HTTP.request>[2],
+  ): Promise<XMLHttpRequest> {
+    let attempt = 0;
+    while (true) {
+      try {
+        return await Zotero.HTTP.request(method, url, options);
+      } catch (err) {
+        if (attempt >= this.maxRetries || !isRetryableError(method, err)) {
+          throw err;
+        }
+        const status = extractHttpStatus(err);
+        let delayMs: number | null = null;
+        if (status === 429 || status === 503) {
+          delayMs = parseRetryAfterMs(extractRetryAfterHeader(err));
+        }
+        if (delayMs === null) {
+          const base = Math.min(
+            BASE_BACKOFF_MS * Math.pow(2, attempt),
+            MAX_BACKOFF_MS,
+          );
+          const jitter = Math.round(base * 0.2 * this.random());
+          delayMs = Math.min(base + jitter, MAX_BACKOFF_MS);
+        }
+        attempt++;
+        log(
+          `HTTP ${method} ${url} failed` +
+            ` (${status ?? "network/timeout"}),` +
+            ` retrying in ${delayMs}ms (attempt ${attempt}/${this.maxRetries})`,
+        );
+        await this.sleep(delayMs);
+      }
+    }
   }
 
   private async request<T>(
     method: string,
     path: string,
     body?: unknown,
-    options?: { responseType?: string },
+    options?: { responseType?: string; timeout?: number },
   ): Promise<T> {
     const url = `${this.baseUrl}/api/v1/sync${path}`;
     const headers: Record<string, string> = {
@@ -76,11 +252,12 @@ export class MisciteApiClient {
     }
 
     // Zotero.HTTP.request throws on non-2xx status codes
-    const response = await Zotero.HTTP.request(method, url, {
+    const response = await this._httpRequestWithRetry(method, url, {
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       responseType: (options?.responseType ??
         "json") as XMLHttpRequestResponseType,
+      timeout: options?.timeout ?? JSON_REQUEST_TIMEOUT_MS,
     });
     return response.response as T;
   }
@@ -167,11 +344,12 @@ export class MisciteApiClient {
 
   async downloadFile(fileId: number): Promise<Uint8Array> {
     const url = `${this.baseUrl}/api/v1/sync` + `/files/${fileId}/download`;
-    const response = await Zotero.HTTP.request("GET", url, {
+    const response = await this._httpRequestWithRetry("GET", url, {
       headers: {
         Authorization: `Bearer ${this.token}`,
       },
       responseType: "arraybuffer",
+      timeout: FILE_REQUEST_TIMEOUT_MS,
     });
     return new Uint8Array(response.response as ArrayBuffer);
   }
@@ -211,13 +389,14 @@ export class MisciteApiClient {
 
     // Pass the raw ArrayBuffer to Zotero.HTTP.request so binary
     // content is not corrupted by string encoding
-    const response = await Zotero.HTTP.request("POST", url, {
+    const response = await this._httpRequestWithRetry("POST", url, {
       headers: {
         Authorization: `Bearer ${this.token}`,
         "Content-Type": `multipart/form-data; boundary=${boundary}`,
       },
       body: body.buffer as unknown as string,
       responseType: "json",
+      timeout: FILE_REQUEST_TIMEOUT_MS,
     });
     return response.response as ApiEnvelope<MisciteFile>;
   }

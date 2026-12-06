@@ -31,6 +31,7 @@
     "lint:check": "prettier --check . && eslint .",
     "lint:fix": "prettier --write . && eslint . --fix",
     "test": "zotero-plugin test",
+    "test:unit": "node tests/run-unit.mjs",
     "update-deps": "npm update --save"
   },
   "dependencies": {

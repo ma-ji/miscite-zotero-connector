@@ -98,6 +98,7 @@ cp .env.example .env
 ```bash
 npm start            # Launch Zotero with hot-reload
 npm run build        # Build .xpi to .scaffold/build/
+npm run test:unit    # Run unit tests
 npm run lint:check   # Check formatting and lint rules
 npm run lint:fix     # Auto-fix
 ```
