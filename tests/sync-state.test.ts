@@ -2,6 +2,7 @@ import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
   getDeleteQueue,
+  getDirtyCollectionItemKeys,
   getRetryPullIds,
   setRetryPullIds,
   getRetryPushKeys,
@@ -113,5 +114,58 @@ describe("sync-state delete notification hoisting and retry queues", () => {
 
     env.setPref("retryPushKeys", "{}");
     assert.deepEqual(getRetryPushKeys(), []);
+  });
+
+  it("handles extraData[id].old.key fallback, nullish extraData, and structured fileKeyMap entries", () => {
+    env.setPref("itemKeyMap", JSON.stringify({ m10: "K_OLD" }));
+    env.setPref(
+      "fileKeyMap",
+      JSON.stringify({ m99: { key: "F_STRUCT", sha256: "abc" } }),
+    );
+
+    // Nullish extraData must not throw
+    handleDeleteNotification("delete", "item", [1], undefined);
+    assert.equal(getDeleteQueue().length, 0);
+
+    // Zotero permanent delete payload with { old: { key } }
+    handleDeleteNotification("delete", "item", [1, 2], {
+      "1": { old: { key: "K_OLD" } },
+      "2": { old: { key: "F_STRUCT" } },
+    });
+
+    assert.deepEqual(
+      getDeleteQueue().map((e) => `${e.type}:${e.id}`),
+      ["item:m10", "file:m99"],
+    );
+  });
+
+  it("tracks collection-item add/remove composite IDs for synced items and miscite.review subtree", () => {
+    const root = env.addCollection({ name: "miscite.review" });
+    const sub = env.addCollection({ name: "Readlist", parentKey: root.key });
+    const outside = env.addCollection({ name: "Personal Unrelated" });
+    env.setPref("rootCollectionId", root.id);
+
+    const syncedItem = env.addItem({ key: "SYNCED_1" });
+    const draggedItem = env.addItem({ key: "DRAGGED_2" });
+    const unrelatedItem = env.addItem({ key: "UNRELATED_3" });
+    env.setPref("itemKeyMap", JSON.stringify({ m1: "SYNCED_1" }));
+
+    handleDeleteNotification(
+      "add",
+      "collection-item",
+      [`${sub.id}-${draggedItem.id}`, `${outside.id}-${unrelatedItem.id}`],
+      {},
+    );
+    handleDeleteNotification(
+      "remove",
+      "collection-item",
+      [`${sub.id}-${syncedItem.id}`],
+      {},
+    );
+
+    assert.deepEqual(getDirtyCollectionItemKeys().sort(), [
+      "DRAGGED_2",
+      "SYNCED_1",
+    ]);
   });
 });

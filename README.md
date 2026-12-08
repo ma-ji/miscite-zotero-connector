@@ -1,34 +1,37 @@
 # Miscite Connector for Zotero
 
-A Zotero plugin (7, 8 & 9) that provides bidirectional synchronization between [miscite.review](https://miscite.review) and your Zotero library.
+A Zotero plugin (7, 8, 9 & 10) that provides bidirectional synchronization between [miscite.review](https://miscite.review) and your Zotero library.
 
 ## Features
 
-- **Two-way sync** — pull items from miscite into Zotero and push local changes back
-- **File attachments** — download files from miscite; upload Zotero attachments back
-- **DOI deduplication** — existing Zotero items with matching DOIs are linked, not duplicated
-- **Collection sync** — miscite folders become nested subcollections under a "miscite.review" root collection
-- **Incremental sync** — only transfers changes since the last sync
-- **Auto-sync** — configurable interval (5, 15, 30, or 60 minutes)
-- **Delete propagation** — items, user collections, and files deleted in Zotero are deleted on the server
-- **Citation metrics** — citation count and FWCI stored in Zotero's Extra field
+- **Two-way sync** — pull items from miscite into Zotero and push local changes, collection moves, notes, and attachments back
+- **File attachments** — download web-uploaded and auto-downloaded PDFs from miscite; upload Zotero attachments (up to 50 MiB across supported document, image, web snapshot, and archive formats) with SHA-256 deduplication
+- **Whole-library deduplication** — existing Zotero items matching by DOI, OpenAlex ID, or title + year are linked into `"miscite.review"` instead of duplicated
+- **Collection sync** — miscite folders become nested subcollections under a `"miscite.review"` root collection; `Readlist` is user-curatable (default destination for miscite search saves), while `Own publications` and `Unfiled` are server-managed
+- **Two-way plain-text notes** — synced cleanly via a tracked child note with HTML ↔ plain-text conversion and explicit clearing support
+- **Incremental sync** — keyset cursor pagination and watermarked retries transfer only changes since the last sync
+- **Auto-sync** — enabled by default once an API token is configured (5, 15, 30, or 60 minutes) and runs via a window-independent timer
+- **Delete propagation** — items, user collections, and files deleted in Zotero propagate to miscite (restoring from Trash before sync cancels the pending delete)
+- **Citation metrics & OpenAlex ID** — OpenAlex ID, citation count, and FWCI stored in Zotero's Extra field without overwriting user lines
 - **Localization** — English and Chinese (zh-CN)
 
 ## Installation
 
-**Requirements:** Zotero 7, 8, or 9 and a [miscite.review](https://miscite.review) account.
+**Requirements:** Zotero 7, 8, 9, or 10 and a [miscite.review](https://miscite.review) account.
 
 1. Download the latest `.xpi` file from [Releases](https://github.com/ma-ji/miscite-zotero-connector/releases)
 2. In Zotero, go to **Tools → Add-ons**
 3. Click the gear icon → **Install Add-on From File…**
 4. Select the downloaded `.xpi` file
 
+Once installed, future updates are delivered automatically via Zotero's built-in add-on updater.
+
 ## Setup
 
-1. Go to **Zotero → Settings → Miscite Connector**
-2. Enter your API token (generate one from your miscite account settings)
+1. Go to **Zotero → Settings → miscite Connector** (or **Edit → Settings → miscite Connector** on Windows/Linux)
+2. Enter your API token (generate one from **Account → API Tokens** on miscite.review)
 3. Click **Test Connection** to verify
-4. Optionally enable auto-sync and set the interval
+4. Auto-sync is enabled by default and starts automatically as soon as your API token is saved (adjust the interval or toggle it off anytime)
 
 The connector syncs with `https://miscite.review`; the server URL is fixed in the extension and is not a user preference.
 
@@ -36,43 +39,42 @@ The connector syncs with `https://miscite.review`; the server URL is fixed in th
 
 ### Syncing
 
-From **Zotero → Settings → Miscite Connector**:
+From **Zotero → Settings → miscite Connector**:
 
 - **Sync Now** — runs an incremental sync (only changes since last sync)
-- **Full Re-sync** — clears all sync state and pulls everything fresh
+- **Full Re-sync** — clears all sync state and pulls everything fresh (disabled while a sync is running)
 
-All synced items live in a **"miscite.review"** collection in your personal Zotero library. The plugin never touches items or collections outside this scope.
+All synced items are organized under the **"miscite.review"** collection in your personal Zotero library. When pulling from miscite, the connector checks your personal library for an existing matching item (by DOI, OpenAlex ID, or title + year) and links it into `"miscite.review"` to prevent duplicates; unmatched items and collections outside `"miscite.review"` are left untouched.
 
 ### How sync works
 
-1. **Pull collections** — miscite folder paths become nested subcollections under "miscite.review"
-2. **Pull items** — new items from miscite are created in Zotero; existing items across the whole Zotero library are linked by DOI without duplication
-3. **Push local changes** — newer Zotero items, nested collection paths, and attachments are pushed back to miscite
-4. **Process deletes** — local item, file, and user-created collection deletes are propagated to the server; system collections are preserved
+1. **Pull collections** — miscite folder paths become nested subcollections under `"miscite.review"`. Protected system collections (`Unfiled`, `Readlist`, `Own publications`) always retain their canonical server names; `Readlist` is user-curatable while `Own publications` and `Unfiled` memberships are server-authoritative (read-only from Zotero). Subcollections created locally inside system folders (e.g. `Readlist / Sub`) are skipped with a warning while their items still sync into the parent collection.
+2. **Pull items** — new items from miscite are created in Zotero; existing items across your personal library are linked by DOI, OpenAlex ID, or title + year without duplication.
+3. **Push local changes** — unmapped items placed in `"miscite.review"`, collection membership moves, edited metadata/notes, nested custom collection paths, and eligible attachments (≤ 50 MiB, supported extensions) are pushed back to miscite.
+4. **Process deletes** — local item, file, and user-created collection deletes are propagated to the server (unless restored from Zotero Trash before sync); system collections are preserved.
 
-When the same item changes on both sides, the newer `updated_at` / Zotero modified timestamp wins. The merge is **non-destructive**: an empty field on one side never blanks a populated field on the other, so a record missing (for example) author info will not wipe authors that already exist on the other side. Server-sourced citation metrics are still refreshed in the Extra field. The protected system collections are `Unfiled`, `Readlist`, and `Own publications`.
+When the same item changes on both sides, the newer UTC timestamp wins. Bibliographic metadata uses **non-destructive merge** (an empty field on one side never blanks a populated field on the other), while **`notes` supports explicit clearing** in both directions via the tracked synced child note. Server-sourced OpenAlex ID and citation metrics are refreshed in the Extra field.
 
 ### Item type mapping
 
-| miscite type               | Zotero type      |
-| -------------------------- | ---------------- |
-| article, journal-article   | Journal Article  |
-| review, editorial          | Journal Article  |
-| book                       | Book             |
-| book-chapter, book-section | Book Section     |
-| conference-paper           | Conference Paper |
-| dataset                    | Dataset          |
-| dissertation, thesis       | Thesis           |
-| preprint                   | Preprint         |
-| report                     | Report           |
-| letter                     | Letter           |
-| patent                     | Patent           |
-| webpage                    | Web Page         |
-| software                   | Computer Program |
+| miscite / OpenAlex type                                         | Zotero type      |
+| --------------------------------------------------------------- | ---------------- |
+| article, journal-article, review, editorial                     | Journal Article  |
+| book, monograph                                                 | Book             |
+| book-chapter, book-section, book-part, chapter, reference-entry | Book Section     |
+| conference-paper, proceedings-article, paper-conference         | Conference Paper |
+| dataset                                                         | Dataset          |
+| dissertation, thesis                                            | Thesis           |
+| preprint, posted-content                                        | Preprint         |
+| report                                                          | Report           |
+| letter                                                          | Letter           |
+| patent                                                          | Patent           |
+| webpage                                                         | Web Page         |
+| software                                                        | Computer Program |
 
-### Citation metrics
+### Citation metrics & OpenAlex ID
 
-Citation count and FWCI (Field-Weighted Citation Impact) from miscite are stored in Zotero's **Extra** field. User-added content in the Extra field is preserved during updates.
+OpenAlex ID (`OpenAlex: W…`), citation count, and FWCI (Field-Weighted Citation Impact) from miscite are stored in Zotero's **Extra** field. User-added content in the Extra field is preserved during updates.
 
 ---
 
@@ -81,7 +83,7 @@ Citation count and FWCI (Field-Weighted Citation Impact) from miscite are stored
 ### Prerequisites
 
 - [Node.js](https://nodejs.org/) >= 22.22.3 (use `nvm use` against `.nvmrc`, or rely on the local build-time `node` devDependency which puts Node 22 on `node_modules/.bin` for `npm run` scripts even when the system `node` is older)
-- [Zotero 7, 8, or 9](https://www.zotero.org/)
+- [Zotero 7, 8, 9, or 10](https://www.zotero.org/)
 
 ### Getting started
 
@@ -109,18 +111,18 @@ npm run lint:fix     # Auto-fix
 src/
 ├── index.ts              # Entry point, global setup
 ├── addon.ts              # Addon class with lifecycle state
-├── hooks.ts              # Lifecycle hooks, sync triggers, delete notifier
+├── hooks.ts              # Lifecycle hooks, sync triggers, delete/collection notifier
 ├── modules/
 │   ├── sync-engine.ts    # Core 4-phase sync orchestration
 │   ├── miscite-api.ts    # REST API client for miscite
 │   ├── library.ts        # Personal library & root collection management
-│   ├── field-mapper.ts   # Bidirectional field/type mapping
-│   ├── file-sync.ts      # File attachment pull/push
-│   ├── preferences.ts    # Preferences pane event wiring
-│   ├── sync-state.ts     # Preference-backed keymap & delete queue
+│   ├── field-mapper.ts   # Bidirectional field/type/note mapping
+│   ├── file-sync.ts      # File attachment pull/push with size/type guards
+│   ├── preferences.ts    # Preferences pane event wiring & live status
+│   ├── sync-state.ts     # Preference-backed keymaps, queues & sync status
 │   └── utils.ts          # Logging utilities
 └── utils/
-    ├── ztoolkit.ts       # ZoteroToolkit initialization
+    ├── ztoolkit.ts       # Minimal toolkit (BasicTool + ProgressWindow) setup
     ├── locale.ts         # Fluent localization helpers
     └── prefs.ts          # Type-safe preference access
 
@@ -138,7 +140,7 @@ addon/
 
 ### Releasing
 
-Releases are automated via GitHub Actions. When a version tag is pushed, the [release workflow](.github/workflows/release.yml) builds the XPI and creates a GitHub Release with the XPI and update manifests attached.
+Releases are automated via GitHub Actions. When a `v*` version tag is pushed, the [release workflow](.github/workflows/release.yml) builds the production XPI, refreshes `update.json` / `update-beta.json` on the `release` GitHub Release (for over-the-air updates in Zotero), and creates the versioned GitHub Release with the XPI and update manifests attached.
 
 To publish a new release:
 
@@ -148,11 +150,11 @@ npx bumpp
 
 This will interactively prompt you to pick a version bump (patch/minor/major), update `package.json`, create a git tag, and push — which triggers the release workflow automatically.
 
-Alternatively, tag and push manually:
+Alternatively, bump `"version"` in `package.json` and `package-lock.json`, commit, then tag and push manually:
 
 ```bash
 git tag v0.2.0
-git push origin v0.2.0
+git push origin main v0.2.0
 ```
 
 ## License

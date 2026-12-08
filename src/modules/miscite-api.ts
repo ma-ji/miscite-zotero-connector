@@ -162,6 +162,7 @@ export interface MisciteCollection {
   description: string | null;
   is_default: boolean;
   is_system: boolean;
+  is_membership_locked?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -193,10 +194,19 @@ export class MisciteApiClient {
   private readonly maxRetries: number;
 
   constructor(options: MisciteApiClientOptions = {}) {
-    this.token = (getPref("apiToken") as string) || "";
+    this.token = ((getPref("apiToken") as string) || "").trim();
     this.sleep = options.sleep ?? defaultSleep;
     this.random = options.random ?? Math.random;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  }
+
+  private _requireToken(): string {
+    if (!this.token) {
+      throw new Error(
+        "API token is not configured. Enter your miscite API token in Settings.",
+      );
+    }
+    return this.token;
   }
 
   private async _httpRequestWithRetry(
@@ -242,9 +252,10 @@ export class MisciteApiClient {
     body?: unknown,
     options?: { responseType?: string; timeout?: number },
   ): Promise<T> {
+    const token = this._requireToken();
     const url = `${this.baseUrl}/api/v1/sync${path}`;
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.token}`,
+      Authorization: `Bearer ${token}`,
       Accept: "application/json",
     };
     if (body !== undefined) {
@@ -332,7 +343,7 @@ export class MisciteApiClient {
   async setItemCollections(
     itemId: number,
     collectionIds: number[],
-  ): Promise<{ ok: boolean }> {
+  ): Promise<{ ok: boolean; collection_ids?: number[] }> {
     return this.request("POST", `/items/${itemId}/collections`, {
       collection_ids: collectionIds,
     });
@@ -343,10 +354,11 @@ export class MisciteApiClient {
   }
 
   async downloadFile(fileId: number): Promise<Uint8Array> {
+    const token = this._requireToken();
     const url = `${this.baseUrl}/api/v1/sync` + `/files/${fileId}/download`;
     const response = await this._httpRequestWithRetry("GET", url, {
       headers: {
-        Authorization: `Bearer ${this.token}`,
+        Authorization: `Bearer ${token}`,
       },
       responseType: "arraybuffer",
       timeout: FILE_REQUEST_TIMEOUT_MS,
@@ -360,22 +372,26 @@ export class MisciteApiClient {
     contentType: string,
     data: Uint8Array,
   ): Promise<ApiEnvelope<MisciteFile>> {
+    const token = this._requireToken();
     const url = `${this.baseUrl}/api/v1/sync` + `/items/${itemId}/files`;
 
     // Build multipart form data manually since FormData
     // is not available in the Zotero sandbox environment.
-    // Sanitize the filename so a CR/LF/quote/control char can't corrupt
-    // the Content-Disposition header (which would drop the extension and
-    // cause a server 400).  The on-disk name is a server UUID, so only the
-    // extension matters; non-ASCII is fine since the body is UTF-8 encoded.
+    // Sanitize the filename and content-type so CR/LF/quote/slash/backslash
+    // or control chars can't corrupt the multipart headers.
     // eslint-disable-next-line no-control-regex -- stripping control chars is the intent
-    const safeName = filename.replace(/[\r\n\x00-\x1f"]/g, "_");
+    const safeName = filename.replace(/[\r\n\x00-\x1f"\\/]/g, "_");
+    const safeContentType =
+      (contentType || "application/octet-stream")
+        // eslint-disable-next-line no-control-regex -- stripping control chars is the intent
+        .replace(/[\r\n\x00-\x1f]/g, "")
+        .trim() || "application/octet-stream";
     const boundary = `----MisciteBoundary${Date.now()}`;
     const header =
       `--${boundary}\r\n` +
       `Content-Disposition: form-data; ` +
       `name="file"; filename="${safeName}"\r\n` +
-      `Content-Type: ${contentType}\r\n\r\n`;
+      `Content-Type: ${safeContentType}\r\n\r\n`;
     const footer = `\r\n--${boundary}--\r\n`;
 
     const headerBytes = new TextEncoder().encode(header);
@@ -391,7 +407,7 @@ export class MisciteApiClient {
     // content is not corrupted by string encoding
     const response = await this._httpRequestWithRetry("POST", url, {
       headers: {
-        Authorization: `Bearer ${this.token}`,
+        Authorization: `Bearer ${token}`,
         "Content-Type": `multipart/form-data; boundary=${boundary}`,
       },
       body: body.buffer as unknown as string,

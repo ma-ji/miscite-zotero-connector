@@ -15,10 +15,15 @@ declare namespace _ZoteroTypes {
       "pushWatermark": string;
       "itemKeyMap": string;
       "collectionKeyMap": string;
+      "collectionMetaMap": string;
       "fileKeyMap": string;
+      "noteKeyMap": string;
       "deleteQueue": string;
       "retryPullIds": string;
       "retryPushKeys": string;
+      "dirtyCollectionItemKeys": string;
+      "skippedFileHashes": string;
+      "lastSyncStatus": string;
       "showSyncNotifications": boolean;
     };
   }

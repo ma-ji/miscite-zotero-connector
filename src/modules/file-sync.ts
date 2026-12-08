@@ -1,24 +1,109 @@
 /**
  * Sync file attachments between miscite and Zotero.
  *
- * Deduplication strategy:
- * - Pull: match by SHA256 first, then by filename.  This prevents
- *   re-downloading identical content even after a full re-sync (when
- *   keymap is cleared) or when filenames differ.
- * - Push: match by SHA256 first (server returns hashes), then by
- *   filename. The server also does SHA256 dedup on upload as a safety
- *   net, but avoiding the upload entirely saves bandwidth.
+ * Deduplication & resilience strategy:
+ * - fileKeyMap stores `{ key, sha256 }` (backward-compatible with legacy string
+ *   entries) so server-side in-place replacements and purged local files are
+ *   detected and re-synced reliably.
+ * - Pre-upload validation mirrors the server's extension allowlist and 50 MiB
+ *   cap before reading file bytes, reads each file once, and records permanent
+ *   non-retryable skips for 413/415/400 so unsupported attachments never freeze
+ *   pushWatermark or loop forever.
  */
-import type { MisciteApiClient, MisciteFile } from "./miscite-api";
-import { getKeyMap, setKeyMap, setSuppressDeleteNotifier } from "./sync-state";
+import {
+  extractHttpStatus,
+  type MisciteApiClient,
+  type MisciteFile,
+} from "./miscite-api";
+import {
+  getFileEntryKey,
+  getFileEntrySha256,
+  getFileKeyMap,
+  getSkippedFileHashes,
+  setFileKeyMap,
+  setSkippedFileHashes,
+  setSuppressDeleteNotifier,
+} from "./sync-state";
 import { log } from "./utils";
+
+/**
+ * Mirrors server `LIBRARY_FILE_EXTENSIONS` in `server/miscite/core/storage.py`.
+ */
+export const ALLOWED_FILE_EXTENSIONS = new Set<string>([
+  ".pdf",
+  ".docx",
+  ".doc",
+  ".rtf",
+  ".txt",
+  ".md",
+  ".odt",
+  ".epub",
+  ".html",
+  ".htm",
+  ".csv",
+  ".xlsx",
+  ".ods",
+  ".pptx",
+  ".odp",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".tiff",
+  ".bmp",
+  ".svg",
+  ".zip",
+]);
+
+/** Server maximum library file upload size (50 MiB). */
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+export function getFileExtension(filename: string): string {
+  const base = filename.split(/[/\\]/).pop() || "";
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot === base.length - 1) return "";
+  return base.slice(dot).toLowerCase();
+}
+
+export function isAllowedFileExtension(filename: string): boolean {
+  return ALLOWED_FILE_EXTENSIONS.has(getFileExtension(filename));
+}
+
+/**
+ * Sanitize a server-provided filename into a safe single basename for
+ * `PathUtils.join(tmpDir.path, ...)`, blocking path traversal (`..`, `/`, `\`)
+ * and Windows/POSIX illegal or control characters.
+ */
+export function sanitizeDownloadFilename(
+  filename: string | null | undefined,
+  fallbackId: number,
+): string {
+  const raw = String(filename || "").trim();
+  // Take final path segment only
+  const lastSegment = raw.split(/[/\\]/).pop() || "";
+  // eslint-disable-next-line no-control-regex -- stripping control chars is intentional
+  let cleaned = lastSegment.replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, "_").trim();
+  // Prevent dot-only or leading-dot traversal segments
+  cleaned = cleaned.replace(/^\.+/, "").replace(/\.+$/, "").trim();
+  if (!cleaned) {
+    return `file_${fallbackId}`;
+  }
+  // Truncate while preserving extension so temp paths stay well under MAX_PATH
+  const maxLen = 160;
+  if (cleaned.length > maxLen) {
+    const ext = getFileExtension(cleaned);
+    const stemMax = Math.max(1, maxLen - ext.length);
+    cleaned = cleaned.slice(0, stemMax) + ext;
+  }
+  return cleaned;
+}
 
 /**
  * Compute SHA-256 hex digest of a Uint8Array using the Mozilla
  * nsICryptoHash XPCOM component available in the Zotero environment.
  */
 function sha256hex(data: Uint8Array): string {
-  // Use nsICryptoHash via XPCOM — available in the Zotero/Gecko env
   const hashComp = (Components.classes as Record<string, any>)[
     "@mozilla.org/security/hash;1"
   ];
@@ -36,52 +121,171 @@ function sha256hex(data: Uint8Array): string {
   return hex;
 }
 
+async function getLocalFileSize(filePath: string): Promise<number | null> {
+  try {
+    const io = IOUtils as unknown as {
+      stat?: (path: string) => Promise<{ size?: number }>;
+    };
+    if (typeof io.stat === "function") {
+      const info = await io.stat(filePath);
+      if (typeof info?.size === "number" && info.size >= 0) {
+        return info.size;
+      }
+    }
+  } catch {
+    // Fall back to checking byteLength after read
+  }
+  return null;
+}
+
 interface LocalAttachmentInfo {
   id: number;
   key: string;
   filename: string;
   filePath: string | null;
+  fileSize: number | null;
   sha256: string | null;
+  data: Uint8Array | null;
+  syncable: boolean;
+  skipReason?: string;
 }
 
 /**
- * Build a list of existing local attachments with their SHA256 hashes
- * for robust deduplication.
+ * Inspect local attachments for an item. Checks extension allowlist and
+ * MAX_UPLOAD_BYTES via `IOUtils.stat` BEFORE reading file bytes, and retains
+ * `data` when `retainBytes` is true so `pushFiles` reads each file only once.
  */
 async function _getLocalAttachments(
   zoteroItem: Zotero.Item,
+  options: { retainBytes?: boolean; enforceUploadPolicy?: boolean } = {},
 ): Promise<LocalAttachmentInfo[]> {
   const result: LocalAttachmentInfo[] = [];
+  const retainBytes = options.retainBytes ?? false;
+  const enforceUploadPolicy = options.enforceUploadPolicy ?? false;
+
   for (const attId of zoteroItem.getAttachments()) {
     const att = Zotero.Items.get(attId);
     if (!att || !att.isAttachment() || att.deleted) continue;
 
     let filename = "";
     let fp: string | null;
+    let fileSize: number | null = null;
     let hash: string | null = null;
+    let data: Uint8Array | null = null;
+    let syncable = true;
+    let skipReason: string | undefined;
+
     try {
       fp = (await att.getFilePathAsync()) || null;
       if (fp) {
         filename = PathUtils.filename(fp);
-        const fileData = await IOUtils.read(fp);
-        hash = sha256hex(fileData);
       }
     } catch {
-      // File may not exist on disk
       fp = null;
     }
     if (!filename) {
       filename = att.attachmentFilename || "";
     }
+
+    if (!fp) {
+      syncable = false;
+      skipReason = "no file on disk";
+    } else if (enforceUploadPolicy && !isAllowedFileExtension(filename)) {
+      syncable = false;
+      skipReason = `unsupported file extension "${getFileExtension(filename) || "(none)"}"`;
+    } else {
+      fileSize = await getLocalFileSize(fp);
+      if (
+        enforceUploadPolicy &&
+        fileSize !== null &&
+        fileSize > MAX_UPLOAD_BYTES
+      ) {
+        syncable = false;
+        skipReason = `file exceeds 50 MiB limit (${fileSize} bytes)`;
+      } else {
+        try {
+          const fileData = await IOUtils.read(fp);
+          fileSize = fileData.byteLength;
+          if (enforceUploadPolicy && fileSize > MAX_UPLOAD_BYTES) {
+            syncable = false;
+            skipReason = `file exceeds 50 MiB limit (${fileSize} bytes)`;
+          } else {
+            hash = sha256hex(fileData);
+            if (retainBytes) {
+              data = fileData;
+            }
+          }
+        } catch {
+          fp = null;
+          syncable = false;
+          skipReason = "file unreadable on disk";
+        }
+      }
+    }
+
     result.push({
       id: attId,
       key: att.key,
       filename,
       filePath: fp,
+      fileSize,
       sha256: hash,
+      data,
+      syncable,
+      skipReason,
     });
   }
   return result;
+}
+
+/**
+ * Determine whether `zItem` has at least one unmapped, syncable local
+ * attachment on disk (ignoring web links, disallowed extensions, >50 MiB files,
+ * and permanently skipped `(key, sha256)` attachments).
+ */
+export async function hasSyncableUnmappedAttachment(
+  zItem: Zotero.Item,
+  mappedFileKeys: Set<string>,
+  skippedFileHashes: Record<string, string>,
+): Promise<boolean> {
+  const attIds =
+    typeof zItem.getAttachments === "function" ? zItem.getAttachments() : [];
+  for (const attId of attIds) {
+    const att = Zotero.Items.get(attId);
+    if (!att || !att.isAttachment() || att.deleted || !att.key) continue;
+    if (mappedFileKeys.has(att.key)) continue;
+
+    let fp: string | null;
+    try {
+      fp = (await att.getFilePathAsync()) || null;
+    } catch {
+      continue;
+    }
+    if (!fp) continue;
+
+    const filename = PathUtils.filename(fp) || att.attachmentFilename || "";
+    if (!isAllowedFileExtension(filename)) continue;
+
+    const size = await getLocalFileSize(fp);
+    if (size !== null && size > MAX_UPLOAD_BYTES) continue;
+
+    const skippedMarker = skippedFileHashes[att.key];
+    if (skippedMarker) {
+      if (size !== null && skippedMarker === `size:${size}`) {
+        continue;
+      }
+      try {
+        const bytes = await IOUtils.read(fp);
+        if (bytes.byteLength > MAX_UPLOAD_BYTES) continue;
+        const hash = sha256hex(bytes);
+        if (skippedMarker === hash) continue;
+      } catch {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 export interface PullFilesResult {
@@ -96,35 +300,38 @@ export interface PushFilesResult {
 
 /**
  * Sync files from miscite to Zotero for a given item.
- * Downloads missing files and attaches them to the Zotero parent item.
+ * Downloads missing or replaced files and attaches them to the Zotero item.
  */
 export async function pullFiles(
   api: MisciteApiClient,
   misciteItemId: number,
   zoteroItem: Zotero.Item,
   libraryID: number,
+  pendingFileDeleteKeys?: Set<string>,
 ): Promise<PullFilesResult> {
-  const fileKeyMap = getKeyMap("fileKeyMap");
+  const fileKeyMap = getFileKeyMap();
   const response = await api.listItemFiles(misciteItemId);
   const remoteFiles = response.data;
   let downloaded = 0;
   let errors = 0;
 
-  // Clean up stale fileKeyMap entries: if a file was deleted on the
-  // server, its map key still exists in fileKeyMap pointing to a local
-  // attachment.  Remove these so pushFiles won't skip the local file.
   const remoteIdSet = new Set(remoteFiles.map((rf) => `m${rf.id}`));
   const itemAttachments = new Map<string, Zotero.Item>();
   for (const id of zoteroItem.getAttachments()) {
     const att = Zotero.Items.get(id);
     if (att?.key) itemAttachments.set(att.key, att);
   }
+
+  // 1. Clean up stale fileKeyMap entries for server-deleted files
   setSuppressDeleteNotifier(true);
   try {
     for (const mk of Object.keys(fileKeyMap)) {
       if (!mk.startsWith("m")) continue;
-      // Only clean entries whose local attachment belongs to this item
-      const localKey = fileKeyMap[mk] as string;
+      const localKey = getFileEntryKey(fileKeyMap[mk]);
+      if (!localKey) {
+        delete fileKeyMap[mk];
+        continue;
+      }
       const localAttachment = itemAttachments.get(localKey);
       if (localAttachment && !remoteIdSet.has(mk)) {
         if (!localAttachment.deleted) {
@@ -137,17 +344,76 @@ export async function pullFiles(
         delete fileKeyMap[mk];
       }
     }
+
+    // 2. Verify already-mapped remote files still exist locally and match sha256
+    //    (catches both purged local attachments and server in-place replacements).
+    for (const rf of remoteFiles) {
+      const mapKey = `m${rf.id}`;
+      if (pendingFileDeleteKeys?.has(mapKey)) continue;
+
+      const entry = fileKeyMap[mapKey];
+      if (!entry) continue;
+
+      const mappedKey = getFileEntryKey(entry);
+      const mappedSha = getFileEntrySha256(entry);
+      const localAtt = mappedKey ? itemAttachments.get(mappedKey) : undefined;
+
+      if (!localAtt || localAtt.deleted) {
+        log(
+          `Mapped local attachment ${mappedKey ?? "(none)"} for ${mapKey}` +
+            ` is missing/trashed — clearing stale mapping to re-download`,
+        );
+        delete fileKeyMap[mapKey];
+        continue;
+      }
+
+      if (rf.sha256 && mappedSha && mappedSha !== rf.sha256) {
+        // Server replaced file content under the same file ID
+        await Zotero.Items.trashTx(localAtt.id);
+        delete fileKeyMap[mapKey];
+        log(
+          `Server file ${mapKey} content changed (${mappedSha.slice(0, 8)}… ->` +
+            ` ${rf.sha256.slice(0, 8)}…) — trashing old local attachment to re-download`,
+        );
+        continue;
+      }
+
+      if (rf.sha256 && !mappedSha && mappedKey) {
+        // Legacy string entry: verify local hash once and upgrade to { key, sha256 }
+        let localHash: string | null = null;
+        try {
+          const fp = (await localAtt.getFilePathAsync()) || null;
+          if (fp) {
+            const bytes = await IOUtils.read(fp);
+            localHash = sha256hex(bytes);
+          }
+        } catch {
+          localHash = null;
+        }
+        if (localHash && localHash !== rf.sha256) {
+          await Zotero.Items.trashTx(localAtt.id);
+          delete fileKeyMap[mapKey];
+          log(
+            `Legacy mapped file ${mapKey} content differs from server` +
+              ` — re-downloading replacement`,
+          );
+        } else {
+          fileKeyMap[mapKey] = { key: mappedKey, sha256: rf.sha256 };
+        }
+      }
+    }
   } finally {
     setSuppressDeleteNotifier(false);
   }
 
-  // Build local attachment index for dedup — but only if there is at least
-  // one remote file that is not already mapped. Hashing every local
-  // attachment on every sync is expensive; when every remote file is already
-  // in fileKeyMap there is nothing to dedup against, so skip the work.
+  // Build local attachment index for dedup — only if there is at least
+  // one unmapped remote file (skipping pending local deletes).
   const localByHash = new Map<string, LocalAttachmentInfo>();
   const localByName = new Map<string, LocalAttachmentInfo>();
-  const hasUnmappedRemote = remoteFiles.some((rf) => !fileKeyMap[`m${rf.id}`]);
+  const hasUnmappedRemote = remoteFiles.some(
+    (rf) =>
+      !fileKeyMap[`m${rf.id}`] && !pendingFileDeleteKeys?.has(`m${rf.id}`),
+  );
   if (hasUnmappedRemote) {
     const localAtts = await _getLocalAttachments(zoteroItem);
     for (const la of localAtts) {
@@ -158,12 +424,19 @@ export async function pullFiles(
 
   for (const rf of remoteFiles) {
     const mapKey = `m${rf.id}`;
-    if (fileKeyMap[mapKey]) continue; // Already mapped
+    if (pendingFileDeleteKeys?.has(mapKey)) {
+      log(`Skipping pull for pending local file delete ${mapKey}`);
+      continue;
+    }
+    if (fileKeyMap[mapKey]) continue; // Already mapped & verified
 
     // 1. Dedup by SHA256 — strongest match
     const hashMatch = rf.sha256 ? localByHash.get(rf.sha256) : null;
     if (hashMatch) {
-      fileKeyMap[mapKey] = hashMatch.key;
+      fileKeyMap[mapKey] = {
+        key: hashMatch.key,
+        sha256: rf.sha256 || hashMatch.sha256 || null,
+      };
       log(
         `Re-linked file by SHA256: ${rf.filename}` +
           ` -> ${hashMatch.key} (${rf.sha256.slice(0, 8)}…)`,
@@ -171,16 +444,18 @@ export async function pullFiles(
       continue;
     }
 
-    // 2. Dedup by filename — fallback, but only when hashes are
-    //    unknown or actually match.  If the server has a known hash
-    //    that differs from the local file, the content was updated
-    //    and we must re-download rather than re-link the old version.
-    const nameMatch = localByName.get(rf.filename);
+    // 2. Dedup by filename — fallback only when hashes are absent or match.
+    const safeRemoteName = sanitizeDownloadFilename(rf.filename, rf.id);
+    const nameMatch =
+      localByName.get(rf.filename) || localByName.get(safeRemoteName);
     if (nameMatch) {
       const hashesMatch =
         !rf.sha256 || !nameMatch.sha256 || rf.sha256 === nameMatch.sha256;
       if (hashesMatch) {
-        fileKeyMap[mapKey] = nameMatch.key;
+        fileKeyMap[mapKey] = {
+          key: nameMatch.key,
+          sha256: rf.sha256 || nameMatch.sha256 || null,
+        };
         log(`Re-linked file by name: ${rf.filename} -> ${nameMatch.key}`);
         continue;
       }
@@ -195,10 +470,7 @@ export async function pullFiles(
     try {
       const data = await api.downloadFile(rf.id);
 
-      // Verify downloaded content matches expected hash. On mismatch the
-      // content is corrupt/truncated, so skip the import entirely (do NOT
-      // set fileKeyMap or the local indices) and leave the file unmapped so
-      // the next sync retries the download.
+      // Verify downloaded content matches expected hash before importing.
       if (rf.sha256) {
         const dlHash = sha256hex(data);
         if (dlHash !== rf.sha256) {
@@ -219,21 +491,25 @@ export async function pullFiles(
         libraryID,
       );
       if (attachment) {
-        fileKeyMap[mapKey] = attachment.key;
+        fileKeyMap[mapKey] = {
+          key: attachment.key,
+          sha256: rf.sha256 || null,
+        };
         downloaded++;
         log(`Downloaded file: ${rf.filename} -> ${attachment.key}`);
 
-        // Add to local index so subsequent remote files in this batch
-        // don't create duplicates
         const info: LocalAttachmentInfo = {
           id: attachment.id,
           key: attachment.key,
-          filename: rf.filename,
+          filename: safeRemoteName,
           filePath: null,
+          fileSize: data.byteLength,
           sha256: rf.sha256 || null,
+          data: null,
+          syncable: true,
         };
         if (info.sha256) localByHash.set(info.sha256, info);
-        localByName.set(rf.filename, info);
+        localByName.set(safeRemoteName, info);
       } else {
         log(`Failed to import downloaded file ${rf.id} (${rf.filename})`);
         errors++;
@@ -244,7 +520,7 @@ export async function pullFiles(
     }
   }
 
-  setKeyMap("fileKeyMap", fileKeyMap);
+  setFileKeyMap(fileKeyMap);
   return { downloaded, errors };
 }
 
@@ -256,21 +532,24 @@ export async function pushFiles(
   misciteItemId: number,
   zoteroItem: Zotero.Item,
 ): Promise<PushFilesResult> {
-  const fileKeyMap = getKeyMap("fileKeyMap");
+  const fileKeyMap = getFileKeyMap();
+  const skippedFileHashes = getSkippedFileHashes();
+  let skippedChanged = false;
 
   // Build reverse map: zotero_key -> miscite map key
   const reverseMap: Record<string, string> = {};
-  for (const [k, v] of Object.entries(fileKeyMap)) {
-    reverseMap[String(v)] = k;
+  for (const [k, entry] of Object.entries(fileKeyMap)) {
+    const localKey = getFileEntryKey(entry);
+    if (localKey) {
+      reverseMap[localKey] = k;
+    }
   }
 
   let uploaded = 0;
   let errors = 0;
 
-  // Hashing every local attachment is expensive. If there are no local
-  // attachments or every non-deleted local attachment is already mapped
-  // (its key is in reverseMap), there is nothing to upload or re-link,
-  // so skip listing remote files and hashing entirely.
+  // Skip listing remote files and hashing if every non-deleted attachment is
+  // already mapped in fileKeyMap.
   const localAttKeys: string[] = [];
   for (const attId of zoteroItem.getAttachments()) {
     const att = Zotero.Items.get(attId);
@@ -281,7 +560,38 @@ export async function pushFiles(
   const allLocalMapped =
     localAttKeys.length === 0 || localAttKeys.every((k) => reverseMap[k]);
   if (allLocalMapped) {
-    setKeyMap("fileKeyMap", fileKeyMap);
+    setFileKeyMap(fileKeyMap);
+    return { uploaded, errors };
+  }
+
+  // Read & hash syncable local attachments ONCE (pre-checking extension + 50 MiB)
+  const localAtts = await _getLocalAttachments(zoteroItem, {
+    retainBytes: true,
+    enforceUploadPolicy: true,
+  });
+
+  // Check whether any unmapped attachment is actually eligible for upload
+  const eligibleUnmapped = localAtts.filter((la) => {
+    if (reverseMap[la.key]) return false;
+    if (!la.syncable || !la.filePath) {
+      if (la.filePath && la.skipReason) {
+        log(
+          `Skipping local attachment ${la.key} (${la.filename}): ${la.skipReason}`,
+        );
+      }
+      return false;
+    }
+    const marker =
+      la.sha256 || (la.fileSize !== null ? `size:${la.fileSize}` : "");
+    if (marker && skippedFileHashes[la.key] === marker) {
+      log(`Skipping previously rejected attachment ${la.key} (${la.filename})`);
+      return false;
+    }
+    return true;
+  });
+
+  if (eligibleUnmapped.length === 0) {
+    setFileKeyMap(fileKeyMap);
     return { uploaded, errors };
   }
 
@@ -291,8 +601,7 @@ export async function pushFiles(
     const resp = await api.listItemFiles(misciteItemId);
     remoteFiles = resp.data;
   } catch (err) {
-    // If we can't list remote files, proceed without client-side dedup
-    // (the server still deduplicates uploads by SHA256).
+    // Proceed without client-side dedup (server still deduplicates by SHA256).
     log(`Failed to list remote files for item ${misciteItemId}: ${err}`);
   }
 
@@ -303,20 +612,27 @@ export async function pushFiles(
     remoteByName.set(rf.filename, rf);
   }
 
-  // Re-establish mappings for any unlinked remote files
-  const localAtts = await _getLocalAttachments(zoteroItem);
+  // Re-establish mappings for unlinked remote files.
+  // Match by SHA256 first, then filename ONLY when hashes are absent or equal
+  // (never silently link a modified local file to a stale remote row!).
   for (const rf of remoteFiles) {
     const mk = `m${rf.id}`;
     if (fileKeyMap[mk]) continue;
 
-    // Match by hash first, then filename
     const hashMatch = rf.sha256
       ? localAtts.find((la) => la.sha256 === rf.sha256)
       : null;
-    const nameMatch = localAtts.find((la) => la.filename === rf.filename);
+    const nameMatch = localAtts.find(
+      (la) =>
+        la.filename === rf.filename &&
+        (!rf.sha256 || !la.sha256 || rf.sha256 === la.sha256),
+    );
     const match = hashMatch || nameMatch;
     if (match) {
-      fileKeyMap[mk] = match.key;
+      fileKeyMap[mk] = {
+        key: match.key,
+        sha256: rf.sha256 || match.sha256 || null,
+      };
       reverseMap[match.key] = mk;
       log(
         `Re-linked remote file ${rf.filename} (m${rf.id})` +
@@ -325,15 +641,22 @@ export async function pushFiles(
     }
   }
 
-  for (const la of localAtts) {
-    if (reverseMap[la.key]) continue; // Already mapped
-    if (!la.filePath) continue; // No file on disk
+  for (const la of eligibleUnmapped) {
+    if (reverseMap[la.key]) continue; // Mapped above
+    if (!la.filePath || !la.data) continue;
+
+    const skipMarker =
+      la.sha256 || (la.fileSize !== null ? `size:${la.fileSize}` : "");
 
     try {
-      // 1. Dedup by SHA256 — skip upload if content already on server
+      // 1. Dedup by SHA256 — skip upload if identical content already on server
       if (la.sha256 && remoteByHash.has(la.sha256)) {
         const existing = remoteByHash.get(la.sha256)!;
-        fileKeyMap[`m${existing.id}`] = la.key;
+        fileKeyMap[`m${existing.id}`] = {
+          key: la.key,
+          sha256: existing.sha256 || la.sha256,
+        };
+        reverseMap[la.key] = `m${existing.id}`;
         log(
           `Skipping upload of ${la.filename}` +
             ` — identical content on server (SHA256 match)`,
@@ -341,18 +664,20 @@ export async function pushFiles(
         continue;
       }
 
-      // 2. Dedup by filename — but only skip when the content is actually
-      //    the same. If a same-named remote file has a KNOWN, DIFFERENT
-      //    hash, the local attachment was edited: re-upload the new content,
-      //    then delete the now-stale remote row (the server keys dedup on
-      //    sha256, so leaving it would create a SECOND row with this name).
+      // 2. Dedup by filename — only skip when hashes are absent or match.
+      //    When a same-named remote file has a KNOWN, DIFFERENT hash, upload
+      //    the new content and delete the now-stale remote row.
       let stale: MisciteFile | null = null;
       if (remoteByName.has(la.filename)) {
         const existing = remoteByName.get(la.filename)!;
         const hashesMatch =
           !la.sha256 || !existing.sha256 || la.sha256 === existing.sha256;
         if (hashesMatch) {
-          fileKeyMap[`m${existing.id}`] = la.key;
+          fileKeyMap[`m${existing.id}`] = {
+            key: la.key,
+            sha256: existing.sha256 || la.sha256 || null,
+          };
+          reverseMap[la.key] = `m${existing.id}`;
           log(`Skipping upload of ${la.filename} — already on server`);
           continue;
         }
@@ -364,8 +689,7 @@ export async function pushFiles(
         );
       }
 
-      // 3. Upload
-      const fileData = await IOUtils.read(la.filePath);
+      // 3. Upload (reusing the bytes already read in _getLocalAttachments)
       const attItem = Zotero.Items.get(la.id);
       const contentType =
         attItem?.attachmentContentType || "application/octet-stream";
@@ -379,19 +703,25 @@ export async function pushFiles(
         misciteItemId,
         la.filename,
         contentType,
-        fileData,
+        la.data,
       );
 
       if (response.data) {
-        fileKeyMap[`m${response.data.id}`] = la.key;
+        fileKeyMap[`m${response.data.id}`] = {
+          key: la.key,
+          sha256: response.data.sha256 || la.sha256 || null,
+        };
+        reverseMap[la.key] = `m${response.data.id}`;
+        if (skippedFileHashes[la.key]) {
+          delete skippedFileHashes[la.key];
+          skippedChanged = true;
+        }
         uploaded++;
         log(
           `Uploaded file: ${la.filename}` +
             ` -> miscite file ${response.data.id}`,
         );
 
-        // Add to remote index so subsequent attachments in this batch
-        // don't create duplicates
         remoteByName.set(la.filename, response.data);
         if (response.data.sha256) {
           remoteByHash.set(response.data.sha256, response.data);
@@ -421,12 +751,29 @@ export async function pushFiles(
         errors++;
       }
     } catch (err) {
-      log(`Failed to push file ${la.key}: ${err}`);
-      errors++;
+      const status = extractHttpStatus(err);
+      if (status === 413 || status === 415 || status === 400) {
+        // Permanent server rejection (size/type/invalid file): record skip so
+        // it never freezes pushWatermark or loops on future syncs.
+        if (skipMarker) {
+          skippedFileHashes[la.key] = skipMarker;
+          skippedChanged = true;
+        }
+        log(
+          `Permanently skipping attachment ${la.key} (${la.filename})` +
+            ` after HTTP ${status}: ${err}`,
+        );
+      } else {
+        log(`Failed to push file ${la.key}: ${err}`);
+        errors++;
+      }
     }
   }
 
-  setKeyMap("fileKeyMap", fileKeyMap);
+  setFileKeyMap(fileKeyMap);
+  if (skippedChanged) {
+    setSkippedFileHashes(skippedFileHashes);
+  }
   return { uploaded, errors };
 }
 
@@ -437,7 +784,8 @@ async function _importAttachment(
   libraryID: number,
 ): Promise<Zotero.Item | null> {
   const tmpDir = Zotero.getTempDirectory();
-  const tmpFile = PathUtils.join(tmpDir.path, fileInfo.filename);
+  const safeFilename = sanitizeDownloadFilename(fileInfo.filename, fileInfo.id);
+  const tmpFile = PathUtils.join(tmpDir.path, safeFilename);
   await IOUtils.write(tmpFile, data);
 
   try {

@@ -234,4 +234,45 @@ describe("MisciteApiClient timeouts and retries", () => {
     );
     assert.equal(postTimeoutAttempts, 1);
   });
+
+  it("trims whitespace from apiToken and short-circuits empty tokens without HTTP calls", async () => {
+    env.setPref("apiToken", "   secret-tok-123\n ");
+    env.httpHandler = async () => ({
+      response: { user_id: "u1", email: "trimmed@example.com" },
+    });
+    const api = new MisciteApiClient({ sleep: async () => {} });
+    const me = await api.testConnection();
+    assert.equal(me.email, "trimmed@example.com");
+    const headers = env.httpCalls[0].options?.headers as Record<string, string>;
+    assert.equal(headers.Authorization, "Bearer secret-tok-123");
+
+    env.httpCalls = [];
+    env.setPref("apiToken", "   \n  ");
+    const emptyApi = new MisciteApiClient({ sleep: async () => {} });
+    await assert.rejects(
+      () => emptyApi.testConnection(),
+      /API token is not configured/,
+    );
+    assert.equal(env.httpCalls.length, 0);
+  });
+
+  it("sanitizes filename slashes/backslashes/quotes and contentType CRLF in uploadFile", async () => {
+    env.httpHandler = async () => ({
+      response: { data: { id: 42 }, server_time: "", has_more: false },
+    });
+    const api = new MisciteApiClient({ sleep: async () => {} });
+    await api.uploadFile(
+      1,
+      '../dir\\bad"name\r\n.pdf',
+      "application/pdf\r\nX-Injected: evil",
+      new Uint8Array([1, 2]),
+    );
+    const rawBuf = env.httpCalls[0].options?.body as ArrayBuffer;
+    const text = new TextDecoder().decode(new Uint8Array(rawBuf));
+    assert.ok(text.includes('filename=".._dir_bad_name__.pdf"'));
+    assert.ok(!text.includes("X-Injected:\r\n"));
+    assert.ok(
+      text.includes("Content-Type: application/pdfX-Injected: evil\r\n\r\n"),
+    );
+  });
 });

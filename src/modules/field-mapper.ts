@@ -1,48 +1,197 @@
 /**
- * Bidirectional field mapping between miscite items and
- * Zotero items.
+ * Bidirectional field mapping between miscite items and Zotero items.
  */
 import type { MisciteItem } from "./miscite-api";
 
 /**
- * Normalize a DOI to its bare identifier form (e.g. "10.1234/foo").
- * Strips common URL prefixes like "https://doi.org/" and "http://dx.doi.org/".
+ * Normalize a DOI to its bare, lowercase identifier form (e.g. "10.1234/foo").
+ * Strips common URL/scheme prefixes like "https://doi.org/", "http://dx.doi.org/",
+ * and "doi:". DOIs are case-insensitive by ISO 26324.
  */
 export function normalizeDoi(doi: string | null | undefined): string {
   if (!doi) return "";
   return doi
     .trim()
     .replace(/^doi:\s*/i, "")
-    .replace(/^https?:\/\/(dx\.)?doi\.org\//i, "");
+    .replace(/^https?:\/\/(dx\.)?doi\.org\//i, "")
+    .trim()
+    .toLowerCase();
 }
 
-// miscite work_type -> Zotero itemType
+/**
+ * Extract the short OpenAlex work identifier (e.g. "W2741809807") from a bare
+ * ID or full URL. Returns "" if no recognizable OpenAlex work ID is found.
+ */
+export function shortOpenAlexId(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  const match = trimmed.match(
+    /^(?:https?:\/\/(?:api\.)?openalex\.org\/(?:works\/)?)?(W\d+)(?:\/.*)?$/i,
+  );
+  if (match) {
+    return match[1].toUpperCase();
+  }
+  return "";
+}
+
+/**
+ * Canonicalize an OpenAlex ID to "https://openalex.org/W..." form (or keep a
+ * non-W trimmed value if already an OpenAlex URL). Returns "" if empty.
+ */
+export function normalizeOpenAlexId(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const shortId = shortOpenAlexId(raw);
+  if (shortId) {
+    return `https://openalex.org/${shortId}`;
+  }
+  return raw.trim();
+}
+
+/**
+ * Extract a 4-digit publication year (1000-2199) from a free-form Zotero date
+ * string (e.g. "2024", "2024-05-15", "May 2024", "05/2024", "15 March 2023").
+ * Returns null for missing or unparseable dates (e.g. "n.d.", "forthcoming").
+ */
+export function extractYear(dateStr: string | null | undefined): number | null {
+  if (!dateStr) return null;
+  const trimmed = dateStr.trim();
+  if (!trimmed) return null;
+
+  try {
+    if (
+      typeof Zotero !== "undefined" &&
+      typeof Zotero.Date?.strToDate === "function"
+    ) {
+      const parsed = Zotero.Date.strToDate(trimmed);
+      if (parsed?.year && /^\d{4}$/.test(String(parsed.year))) {
+        const y = parseInt(String(parsed.year), 10);
+        if (y >= 1000 && y <= 2199) return y;
+      }
+    }
+  } catch {
+    // Fall back to regex extraction
+  }
+
+  const match = trimmed.match(/\b(1\d{3}|20\d{2}|21\d{2})\b/);
+  if (!match) return null;
+  const year = parseInt(match[1], 10);
+  return isNaN(year) ? null : year;
+}
+
+/**
+ * Convert a Zotero HTML child note to clean plain text for miscite's `notes`
+ * field (preventing raw `<p>`/`<div>` markup in miscite UI, BibTeX, and RIS).
+ */
+export function noteHtmlToPlainText(raw: string | null | undefined): string {
+  if (!raw) return "";
+  let text = raw.replace(/\r\n?/g, "\n");
+  // Convert explicit line breaks and block-level closing tags to newlines
+  text = text.replace(/<br\s*\/?>/gi, "\n");
+  text = text.replace(/<\/(?:p|div|li|h[1-6]|blockquote|tr|pre)>/gi, "\n");
+  // Remove remaining HTML tags
+  text = text.replace(/<[^>]+>/g, "");
+  // Decode HTML entities
+  text = text
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
+      const code = parseInt(hex, 16);
+      return isNaN(code) ? "" : String.fromCodePoint(code);
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = parseInt(dec, 10);
+      return isNaN(code) ? "" : String.fromCodePoint(code);
+    })
+    .replace(/&amp;/gi, "&");
+  // Normalize whitespace per line and collapse excessive blank lines
+  text = text
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return text;
+}
+
+/**
+ * Convert plain-text miscite `notes` into safe Zotero child-note HTML so
+ * paragraphs and line breaks render faithfully in Zotero.
+ */
+export function plainTextToNoteHtml(raw: string): string {
+  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return "";
+  const escapeHtml = (s: string): string =>
+    s
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
+  const paragraphs = normalized
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => `<p>${escapeHtml(p).replace(/\n/g, "<br/>")}</p>`);
+  return paragraphs.join("");
+}
+
+// miscite / OpenAlex work_type -> Zotero itemType
 const WORK_TYPE_TO_ZOTERO: Record<string, string> = {
   article: "journalArticle",
   "journal-article": "journalArticle",
+  review: "journalArticle",
+  editorial: "journalArticle",
   book: "book",
+  monograph: "book",
   "book-chapter": "bookSection",
   "book-section": "bookSection",
+  "book-part": "bookSection",
+  chapter: "bookSection",
+  "reference-entry": "bookSection",
   "conference-paper": "conferencePaper",
+  "proceedings-article": "conferencePaper",
+  "paper-conference": "conferencePaper",
   dataset: "dataset",
   dissertation: "thesis",
   thesis: "thesis",
   preprint: "preprint",
+  "posted-content": "preprint",
   report: "report",
-  review: "journalArticle",
   letter: "letter",
-  editorial: "journalArticle",
   patent: "patent",
   webpage: "webpage",
   software: "computerProgram",
 };
 
-// Reverse mapping
+// Reverse mapping (first key wins per Zotero itemType)
 const ZOTERO_TO_WORK_TYPE: Record<string, string> = {};
 for (const [k, v] of Object.entries(WORK_TYPE_TO_ZOTERO)) {
   if (!ZOTERO_TO_WORK_TYPE[v]) {
     ZOTERO_TO_WORK_TYPE[v] = k;
   }
+}
+
+export function workTypeToZoteroType(
+  workType: string | null | undefined,
+): string {
+  return (
+    WORK_TYPE_TO_ZOTERO[(workType || "").trim().toLowerCase()] ||
+    "journalArticle"
+  );
+}
+
+export function workTypeMatchesZoteroType(
+  workType: string | null | undefined,
+  zoteroItemType: string,
+): boolean {
+  if (!workType) return false;
+  const mapped = WORK_TYPE_TO_ZOTERO[workType.trim().toLowerCase()];
+  if (mapped) return mapped === zoteroItemType;
+  return workType.trim().toLowerCase() === zoteroItemType.trim().toLowerCase();
 }
 
 /**
@@ -70,12 +219,18 @@ function parseAuthorName(name: string): {
 }
 
 /**
- * Build extra field lines for citation metrics.
+ * Build managed Extra field lines for OpenAlex ID and citation metrics.
  */
 function buildExtraLines(item: MisciteItem): string[] {
   const lines: string[] = [];
-  const dateStr = new Date().toISOString().split("T")[0];
+  const oaShort = shortOpenAlexId(item.openalex_id);
+  if (oaShort) {
+    lines.push(`OpenAlex: ${oaShort}`);
+  } else if (item.openalex_id && item.openalex_id.trim()) {
+    lines.push(`OpenAlex: ${item.openalex_id.trim()}`);
+  }
 
+  const dateStr = new Date().toISOString().split("T")[0];
   if (item.cited_by_count != null) {
     lines.push(
       `${item.cited_by_count} citations` + ` (OpenAlex/DOI) [${dateStr}]`,
@@ -90,46 +245,56 @@ function buildExtraLines(item: MisciteItem): string[] {
 }
 
 /**
- * Parse citation count and FWCI from Zotero extra field.
+ * Parse OpenAlex ID, citation count, and FWCI from Zotero Extra field.
  */
-function parseExtraMetrics(extra: string): {
+export function parseExtraMetadata(extra: string): {
+  openalexId: string | null;
   citedByCount: number | null;
   fwci: number | null;
   otherLines: string[];
 } {
+  let openalexId: string | null = null;
   let citedByCount: number | null = null;
   let fwci: number | null = null;
   const otherLines: string[] = [];
 
   for (const line of extra.split("\n")) {
     const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    const oaMatch = trimmed.match(/^OpenAlex(?:\s+ID)?:\s*(.+)$/i);
+    if (oaMatch) {
+      const normalized = normalizeOpenAlexId(oaMatch[1]);
+      if (normalized) {
+        openalexId = normalized;
+      }
+      continue;
+    }
+
     const citMatch = trimmed.match(/^(\d+)\s+citations\s+\(OpenAlex/i);
     if (citMatch) {
       citedByCount = parseInt(citMatch[1], 10);
       continue;
     }
+
     const fwciMatch = trimmed.match(/^FWCI:\s*([\d.]+)/i);
     if (fwciMatch) {
       fwci = parseFloat(fwciMatch[1]);
       continue;
     }
-    if (trimmed) {
-      otherLines.push(trimmed);
-    }
+
+    otherLines.push(trimmed);
   }
-  return { citedByCount, fwci, otherLines };
+  return { openalexId, citedByCount, fwci, otherLines };
 }
 
 /**
- * Convert a miscite item to Zotero item data for
- * creation/update.
+ * Convert a miscite item to Zotero item data for creation/update.
  */
 export function misciteToZoteroData(
   item: MisciteItem,
 ): Record<string, unknown> {
-  const itemType =
-    WORK_TYPE_TO_ZOTERO[(item.work_type || "").toLowerCase()] ||
-    "journalArticle";
+  const itemType = workTypeToZoteroType(item.work_type);
 
   const creators = (item.authors || []).map((name: string) => {
     const parsed = parseAuthorName(
@@ -153,13 +318,24 @@ export function misciteToZoteroData(
     abstractNote: item.abstract || "",
   };
 
-  // Map source_display_name based on item type
-  if (itemType === "journalArticle" || itemType === "preprint") {
-    data.publicationTitle = item.source_display_name || "";
-  } else if (itemType === "bookSection" || itemType === "conferencePaper") {
-    data.proceedingsTitle = item.source_display_name || "";
+  // Map source_display_name to the Zotero 7–10 field valid for each itemType
+  const venue = item.source_display_name || "";
+  if (itemType === "journalArticle") {
+    data.publicationTitle = venue;
+  } else if (itemType === "preprint") {
+    data.repository = venue;
+  } else if (itemType === "bookSection") {
+    data.bookTitle = venue;
+  } else if (itemType === "conferencePaper") {
+    data.proceedingsTitle = venue;
   } else if (itemType === "book") {
-    data.publisher = item.source_display_name || "";
+    data.publisher = venue;
+  } else if (itemType === "thesis") {
+    data.university = venue;
+  } else if (itemType === "report") {
+    data.institution = venue;
+  } else if (itemType === "webpage") {
+    data.websiteTitle = venue;
   }
 
   if (extraLines.length > 0) {
@@ -169,47 +345,86 @@ export function misciteToZoteroData(
   return data;
 }
 
+export interface ZoteroToMisciteOptions {
+  /**
+   * True when this Zotero item previously had a synced child note tracked in
+   * noteKeyMap. If all child notes are now gone/empty, send `notes: ""` to
+   * explicitly clear `LibraryItem.notes` on the server; otherwise omit `notes`
+   * so sparse Zotero items never accidentally blank server-authored notes.
+   */
+  hadSyncedNote?: boolean;
+  /**
+   * Last known server work_type for this item (if any). Preserves finer
+   * OpenAlex subtypes (e.g. "journal-article", "review", "editorial") when
+   * Zotero's itemType is equivalent, avoiding push-churn loops.
+   */
+  existingWorkType?: string | null;
+}
+
 /**
- * Convert a Zotero item to miscite API fields for
- * creation/update.
+ * Convert a Zotero item to miscite API fields for creation/update.
  */
 export function zoteroToMisciteData(
   zoteroItem: Zotero.Item,
+  options: ZoteroToMisciteOptions = {},
 ): Partial<MisciteItem> {
   const itemType = zoteroItem.itemTypeID
     ? Zotero.ItemTypes.getName(zoteroItem.itemTypeID)
     : "journalArticle";
-  const workType = ZOTERO_TO_WORK_TYPE[itemType] || itemType;
+  const workType =
+    options.existingWorkType &&
+    workTypeMatchesZoteroType(options.existingWorkType, itemType)
+      ? options.existingWorkType
+      : ZOTERO_TO_WORK_TYPE[itemType] || itemType;
 
-  // Extract authors — use getCreatorsJSON() which returns
-  // objects with string creatorType (e.g. "author", "editor")
+  // Extract authors — prefer "author" creators, fall back to "editor" for
+  // edited volumes that have no author creators.
   const creators = zoteroItem.getCreatorsJSON() as Array<{
     creatorType?: string;
     firstName?: string;
     lastName?: string;
     name?: string;
   }>;
-  const authors = creators
-    .filter((c) => c.creatorType === "author" || !c.creatorType)
-    .map((c) => {
-      if (c.firstName && c.lastName) {
-        return `${c.firstName} ${c.lastName}`;
-      }
-      return c.lastName || c.name || "";
-    })
-    .filter(Boolean);
+  const formatCreators = (list: typeof creators): string[] =>
+    list
+      .map((c) => {
+        if (c.firstName && c.lastName) {
+          return `${c.firstName} ${c.lastName}`;
+        }
+        return c.lastName || c.name || "";
+      })
+      .filter(Boolean);
+
+  let authors = formatCreators(
+    creators.filter((c) => c.creatorType === "author" || !c.creatorType),
+  );
+  if (authors.length === 0) {
+    authors = formatCreators(
+      creators.filter((c) => c.creatorType === "editor"),
+    );
+  }
 
   const doi = normalizeDoi(zoteroItem.getField("DOI") as string);
   const title = zoteroItem.getField("title") as string;
   const date = zoteroItem.getField("date") as string;
-  const publicationYear = date ? parseInt(date.slice(0, 4), 10) || null : null;
+  const publicationYear = extractYear(date);
   const abstractNote = zoteroItem.getField("abstractNote") as string;
   const extra = (zoteroItem.getField("extra") as string) || "";
 
-  // Source display name — try each field independently since
-  // getField throws for fields not valid on this item type
+  // Source display name — try each venue field independently since
+  // getField throws for fields not valid on this item type.
   let sourceDisplayName = "";
-  for (const f of ["publicationTitle", "proceedingsTitle", "publisher"]) {
+  const venueFields = [
+    "publicationTitle",
+    "bookTitle",
+    "proceedingsTitle",
+    "repository",
+    "websiteTitle",
+    "university",
+    "institution",
+    "publisher",
+  ];
+  for (const f of venueFields) {
     try {
       const val = zoteroItem.getField(f) as string;
       if (val) {
@@ -221,17 +436,16 @@ export function zoteroToMisciteData(
     }
   }
 
-  // Parse metrics from extra field. cited_by_count/fwci are server-authored
-  // (the connector only ever displays them, round-tripped from the Extra text
-  // at reduced precision) — the server is the sole writer, so we never push
-  // them back. We still need otherLines for zotero_extra.
-  const metrics = parseExtraMetrics(extra);
+  // Parse Extra metadata: extract OpenAlex ID for dedup & enrichment, and keep
+  // non-metric lines for zotero_extra. cited_by_count/fwci are server-authored
+  // and are never pushed back.
+  const extraMeta = parseExtraMetadata(extra);
 
-  // Build full payload preserving all Zotero fields
+  // Build full payload preserving Zotero fields
   const payload: Record<string, unknown> = {
     zotero_item_type: itemType,
     abstract: abstractNote || undefined,
-    zotero_extra: metrics.otherLines.join("\n") || undefined,
+    zotero_extra: extraMeta.otherLines.join("\n") || undefined,
   };
 
   // Add additional Zotero-specific fields to payload
@@ -264,20 +478,17 @@ export function zoteroToMisciteData(
     }
   }
 
-  // Read non-deleted child notes if available. Only include `notes` in the
-  // returned partial object when at least one non-empty child note exists,
-  // so PUT /items/{id} never blanks server-authored notes.
+  // Read non-deleted child notes and convert Zotero HTML to clean plain text.
   const noteTexts: string[] = [];
   if (typeof zoteroItem.getNotes === "function") {
     for (const noteId of zoteroItem.getNotes()) {
       const noteItem = Zotero.Items.get(noteId);
       if (!noteItem || noteItem.deleted) continue;
-      const text =
-        typeof noteItem.getNote === "function"
-          ? (noteItem.getNote() || "").trim()
-          : "";
-      if (text) {
-        noteTexts.push(text);
+      const rawHtml =
+        typeof noteItem.getNote === "function" ? noteItem.getNote() || "" : "";
+      const plain = noteHtmlToPlainText(rawHtml);
+      if (plain) {
+        noteTexts.push(plain);
       }
     }
   }
@@ -292,8 +503,14 @@ export function zoteroToMisciteData(
     abstract: abstractNote || null,
     payload,
   };
+  if (extraMeta.openalexId) {
+    result.openalex_id = extraMeta.openalexId;
+  }
   if (noteTexts.length > 0) {
     result.notes = noteTexts.join("\n\n");
+  } else if (options.hadSyncedNote) {
+    // Explicit clear: synced note was deleted or emptied in Zotero.
+    result.notes = "";
   }
   return result;
 }

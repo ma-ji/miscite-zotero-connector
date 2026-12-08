@@ -1,7 +1,7 @@
 {
   "name": "miscite-zotero-connector",
   "type": "module",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "description": "Two-way sync between miscite and Zotero",
   "author": "miscite",
   "homepage": "https://github.com/ma-ji/miscite-zotero-connector#readme",
@@ -35,7 +35,7 @@
     "update-deps": "npm update --save"
   },
   "dependencies": {
-    "zotero-plugin-toolkit": "^5.1.0-beta.13"
+    "zotero-plugin-toolkit": "^6.0.0"
   },
   "devDependencies": {
     "@zotero-plugin/eslint-config": "^0.6.7",

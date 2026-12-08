@@ -3,6 +3,15 @@ import { basename, join as pathJoin } from "node:path";
 
 const PREFS_PREFIX = "extensions.miscite-connector";
 
+/** Format a Date as Zotero's SQLite UTC string `"YYYY-MM-DD HH:MM:SS"`. */
+export function formatSqlUtc(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}` +
+    ` ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`
+  );
+}
+
 export interface MockItemInit {
   id?: number;
   key?: string;
@@ -53,15 +62,19 @@ export class MockZoteroItem {
   attachmentContentType: string;
   parentKey: string | false;
   saveTxError?: Error;
+  saveTxCalls: Array<{ skipDateModifiedUpdate?: boolean } | undefined> = [];
+  protected env: MockZoteroEnv;
 
   constructor(env: MockZoteroEnv, init: MockItemInit = {}) {
+    this.env = env;
     this.id = init.id ?? env.nextId();
     this.key = init.key ?? `KEY_${this.id}`;
     this.libraryID = init.libraryID ?? 1;
     this.itemType = init.itemType ?? "journalArticle";
     this.itemTypeID = init.itemTypeID ?? env.getItemTypeID(this.itemType);
     this.deleted = init.deleted ?? false;
-    this.dateModified = init.dateModified ?? "2026-01-01T00:00:00Z";
+    // Realistic Zotero SQLite UTC format (space separator, no "Z")
+    this.dateModified = init.dateModified ?? "2026-01-01 00:00:00";
     this.fields = { ...(init.fields ?? {}) };
     this.creators = [...(init.creators ?? [])];
     this.collections = [...(init.collections ?? [])];
@@ -115,10 +128,18 @@ export class MockZoteroItem {
     if (!this.collections.includes(colId)) {
       this.collections.push(colId);
     }
+    const col = this.env.collections.get(colId);
+    if (col) {
+      col.itemIds.add(this.id);
+    }
   }
 
   removeFromCollection(colId: number): void {
     this.collections = this.collections.filter((id) => id !== colId);
+    const col = this.env.collections.get(colId);
+    if (col) {
+      col.itemIds.delete(this.id);
+    }
   }
 
   getAttachments(): number[] {
@@ -141,8 +162,12 @@ export class MockZoteroItem {
     return this.filePath ?? false;
   }
 
-  async saveTx(): Promise<number> {
+  async saveTx(opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
+    this.saveTxCalls.push(opts);
     if (this.saveTxError) throw this.saveTxError;
+    if (!opts?.skipDateModifiedUpdate && this.env.bumpDateModifiedOnSave) {
+      this.dateModified = formatSqlUtc(new Date());
+    }
     return this.id;
   }
 }
@@ -181,7 +206,7 @@ export class MockZoteroCollection {
     this.name = init.name;
     this.parentKey = init.parentKey ?? false;
     this.deleted = init.deleted ?? false;
-    this.dateModified = init.dateModified ?? "2026-01-01T00:00:00Z";
+    this.dateModified = init.dateModified ?? "2026-01-01 00:00:00";
     this.itemIds = new Set(init.itemIds ?? []);
     this.saveTxError = init.saveTxError;
     this.eraseTxError = init.eraseTxError;
@@ -191,13 +216,33 @@ export class MockZoteroCollection {
     return this.itemIds.has(itemId);
   }
 
-  addItem(itemId: number): void {
+  async addItem(itemId: number): Promise<void> {
     this.itemIds.add(itemId);
+    const item = this.env.items.get(itemId);
+    if (item && !item.collections.includes(this.id)) {
+      item.collections.push(this.id);
+    }
+  }
+
+  async addItems(itemIds: number[]): Promise<void> {
+    for (const id of itemIds) {
+      await this.addItem(id);
+    }
   }
 
   getChildItems(asIDs?: boolean): number[] {
     if (asIDs) return Array.from(this.itemIds);
     return Array.from(this.itemIds);
+  }
+
+  getChildCollections(asIDs?: boolean): number[] {
+    const out: number[] = [];
+    for (const col of this.env.collections.values()) {
+      if (!col.deleted && col.parentKey === this.key) {
+        out.push(col.id);
+      }
+    }
+    return asIDs ? out : out;
   }
 
   getDescendents(
@@ -218,14 +263,26 @@ export class MockZoteroCollection {
     return out;
   }
 
-  async saveTx(): Promise<number> {
+  async saveTx(opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
     if (this.saveTxError) throw this.saveTxError;
+    if (!opts?.skipDateModifiedUpdate && this.env.bumpDateModifiedOnSave) {
+      this.dateModified = formatSqlUtc(new Date());
+    }
     this.env.collections.set(this.id, this);
     return this.id;
   }
 
   async eraseTx(): Promise<void> {
     if (this.eraseTxError) throw this.eraseTxError;
+    // Mirror real Zotero cascade: erasing a parent also deletes its descendants
+    const descendants = this.getDescendents(false, "collection");
+    for (const desc of descendants) {
+      const sub = this.env.collections.get(desc.id);
+      if (sub) {
+        sub.deleted = true;
+        this.env.collections.delete(sub.id);
+      }
+    }
     this.deleted = true;
     this.env.collections.delete(this.id);
   }
@@ -244,6 +301,9 @@ export class MockZoteroEnv {
   items = new Map<number, MockZoteroItem>();
   collections = new Map<number, MockZoteroCollection>();
   files = new Map<string, Uint8Array>();
+  fileSizes = new Map<string, number>();
+  fileReadCounts = new Map<string, number>();
+  bumpDateModifiedOnSave = false;
   logs: unknown[][] = [];
   httpHandler: MockHttpHandler | null = null;
   httpCalls: Array<{
@@ -258,19 +318,29 @@ export class MockZoteroEnv {
     [4, "preprint"],
     [5, "attachment"],
     [6, "note"],
+    [7, "bookSection"],
+    [8, "thesis"],
+    [9, "report"],
+    [10, "webpage"],
   ]);
 
   constructor() {
     this.setPref("apiToken", "test-token");
+    this.setPref("autoSyncEnabled", true);
     this.setPref("lastSyncTime", "");
     this.setPref("pushWatermark", "");
     this.setPref("rootCollectionId", 0);
     this.setPref("itemKeyMap", "{}");
     this.setPref("collectionKeyMap", "{}");
+    this.setPref("collectionMetaMap", "{}");
     this.setPref("fileKeyMap", "{}");
+    this.setPref("noteKeyMap", "{}");
     this.setPref("deleteQueue", "[]");
     this.setPref("retryPullIds", "[]");
     this.setPref("retryPushKeys", "[]");
+    this.setPref("dirtyCollectionItemKeys", "[]");
+    this.setPref("skippedFileHashes", "{}");
+    this.setPref("lastSyncStatus", "");
     this.setPref("showSyncNotifications", false);
   }
 
@@ -323,18 +393,36 @@ export class MockZoteroEnv {
 function installMockGlobals(env: MockZoteroEnv): void {
   class BoundItem extends MockZoteroItem {
     constructor(itemType?: string) {
-      super(env, { itemType: itemType ?? "journalArticle" });
+      super(env, {
+        itemType: itemType ?? "journalArticle",
+        dateModified: formatSqlUtc(new Date()),
+      });
     }
-    override async saveTx(): Promise<number> {
-      await super.saveTx();
+    override async saveTx(opts?: {
+      skipDateModifiedUpdate?: boolean;
+    }): Promise<number> {
+      await super.saveTx(opts);
       env.items.set(this.id, this);
+      if (this.itemType === "note" && this.parentKey) {
+        for (const candidate of env.items.values()) {
+          if (
+            candidate.libraryID === this.libraryID &&
+            candidate.key === this.parentKey
+          ) {
+            if (!candidate.notes.includes(this.id)) {
+              candidate.notes.push(this.id);
+            }
+            break;
+          }
+        }
+      }
       return this.id;
     }
   }
 
   class BoundCollection extends MockZoteroCollection {
     constructor() {
-      super(env, { name: "" });
+      super(env, { name: "", dateModified: formatSqlUtc(new Date()) });
     }
   }
 
@@ -356,7 +444,23 @@ function installMockGlobals(env: MockZoteroEnv): void {
           if (cond.condition === "libraryID") {
             if (String(item.libraryID) !== cond.value) ok = false;
           } else if (cond.condition === "DOI") {
-            if (item.getField("DOI") !== cond.value) ok = false;
+            const val = item.getField("DOI");
+            if (cond.operator === "contains") {
+              if (!val.toLowerCase().includes(cond.value.toLowerCase())) {
+                ok = false;
+              }
+            } else if (val !== cond.value) {
+              ok = false;
+            }
+          } else if (cond.condition === "extra") {
+            const val = item.getField("extra");
+            if (cond.operator === "contains") {
+              if (!val.toLowerCase().includes(cond.value.toLowerCase())) {
+                ok = false;
+              }
+            } else if (val !== cond.value) {
+              ok = false;
+            }
           } else if (cond.condition === "title") {
             if (
               item.getField("title").trim().toLowerCase() !==
@@ -451,6 +555,7 @@ function installMockGlobals(env: MockZoteroEnv): void {
           filePath: storedPath,
           attachmentFilename: filename,
           attachmentContentType: opts.contentType,
+          dateModified: formatSqlUtc(new Date()),
         });
         const parent = env.items.get(opts.parentItemID);
         if (parent) {
@@ -513,7 +618,16 @@ function installMockGlobals(env: MockZoteroEnv): void {
   };
 
   const IOUtilsMock = {
+    async stat(path: string): Promise<{ size: number }> {
+      if (env.fileSizes.has(path)) {
+        return { size: env.fileSizes.get(path)! };
+      }
+      const data = env.files.get(path);
+      if (!data) throw new Error(`ENOENT: ${path}`);
+      return { size: data.byteLength };
+    },
     async read(path: string): Promise<Uint8Array> {
+      env.fileReadCounts.set(path, (env.fileReadCounts.get(path) ?? 0) + 1);
       const data = env.files.get(path);
       if (!data) throw new Error(`ENOENT: ${path}`);
       return data;
