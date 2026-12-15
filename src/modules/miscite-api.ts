@@ -54,6 +54,40 @@ export function extractHttpStatus(err: unknown): number | null {
   return null;
 }
 
+export function extractHttpErrorBody(
+  err: unknown,
+): Record<string, unknown> | null {
+  if (!err || typeof err !== "object") return null;
+  const e = err as {
+    body?: unknown;
+    data?: unknown;
+    xmlhttp?: { response?: unknown; responseText?: unknown };
+  };
+  const candidates = [
+    e.body,
+    e.data,
+    e.xmlhttp?.response,
+    e.xmlhttp?.responseText,
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (typeof candidate === "object" && !Array.isArray(candidate)) {
+      return candidate as Record<string, unknown>;
+    }
+    if (typeof candidate === "string") {
+      try {
+        const parsed = JSON.parse(candidate);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Not valid JSON
+      }
+    }
+  }
+  return null;
+}
+
 function extractRetryAfterHeader(err: unknown): string | null {
   if (!err || typeof err !== "object") return null;
   const e = err as {
@@ -152,6 +186,8 @@ export interface MisciteItem {
   fwci: number | null;
   payload: Record<string, unknown>;
   collection_ids: number[];
+  zotero_item_key?: string | null;
+  collections_updated_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -163,6 +199,7 @@ export interface MisciteCollection {
   is_default: boolean;
   is_system: boolean;
   is_membership_locked?: boolean;
+  zotero_collection_key?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -178,12 +215,68 @@ export interface MisciteFile {
   created_at: string;
 }
 
+export interface DeletedItemTombstone {
+  id: number;
+  zotero_item_key?: string | null;
+  deleted_at?: string | null;
+}
+
+export interface DeletedCollectionTombstone {
+  id: number;
+  zotero_collection_key?: string | null;
+  deleted_at?: string | null;
+}
+
 export interface ApiEnvelope<T> {
   data: T;
   server_time: string;
   has_more: boolean;
   next_cursor?: string;
   deleted_ids?: number[];
+  deleted_items?: DeletedItemTombstone[];
+  deleted_collections?: DeletedCollectionTombstone[];
+  item_updated_at?: string;
+  ignored_collection_ids?: number[];
+}
+
+export interface CreateItemRequest extends Partial<MisciteItem> {
+  collection_mode?: "merge" | "replace";
+  allow_resurrect?: boolean;
+  force_relink?: boolean;
+}
+
+export interface UpdateItemRequest extends Partial<MisciteItem> {
+  force_relink?: boolean;
+  clear_fields?: string[];
+}
+
+export interface CreateCollectionOptions {
+  zotero_collection_key?: string | null;
+  force_relink?: boolean;
+  allow_resurrect?: boolean;
+}
+
+export interface UpdateCollectionRequest extends Partial<MisciteCollection> {
+  force_relink?: boolean;
+}
+
+export interface DeleteResponse {
+  ok: boolean;
+  already_deleted?: boolean;
+  server_time?: string;
+  item_id?: number;
+  item_updated_at?: string;
+  affected_item_ids?: number[];
+  affected_item_updated_at?: string;
+}
+
+export interface SetItemCollectionsResponse {
+  ok: boolean;
+  collection_ids?: number[];
+  updated_at?: string;
+  collections_updated_at?: string;
+  server_time?: string;
+  ignored_collection_ids?: number[];
 }
 
 export class MisciteApiClient {
@@ -283,10 +376,12 @@ export class MisciteApiClient {
   async listItems(
     since?: string,
     cursor?: string,
+    includeDeleted = false,
   ): Promise<ApiEnvelope<MisciteItem[]>> {
     const params: string[] = [];
     if (since) params.push(`since=${encodeURIComponent(since)}`);
     if (cursor) params.push(`cursor=${encodeURIComponent(cursor)}`);
+    if (includeDeleted) params.push("include_deleted=true");
     const qs = params.length > 0 ? `?${params.join("&")}` : "";
     return this.request("GET", `/items${qs}`);
   }
@@ -295,55 +390,66 @@ export class MisciteApiClient {
     return this.request("GET", `/items/${id}`);
   }
 
-  async createItem(
-    item: Partial<MisciteItem>,
-  ): Promise<ApiEnvelope<MisciteItem>> {
+  async createItem(item: CreateItemRequest): Promise<ApiEnvelope<MisciteItem>> {
     return this.request("POST", "/items", item);
   }
 
   async updateItem(
     id: number,
-    fields: Partial<MisciteItem>,
+    fields: UpdateItemRequest,
   ): Promise<ApiEnvelope<MisciteItem>> {
     return this.request("PUT", `/items/${id}`, fields);
   }
 
-  async deleteItem(id: number): Promise<{ ok: boolean }> {
+  async deleteItem(id: number): Promise<DeleteResponse> {
     return this.request("DELETE", `/items/${id}`);
   }
 
   async listCollections(
     since?: string,
+    includeDeleted = false,
   ): Promise<ApiEnvelope<MisciteCollection[]>> {
-    const qs = since ? `?since=${encodeURIComponent(since)}` : "";
+    const params: string[] = [];
+    if (since) params.push(`since=${encodeURIComponent(since)}`);
+    if (includeDeleted) params.push("include_deleted=true");
+    const qs = params.length > 0 ? `?${params.join("&")}` : "";
     return this.request("GET", `/collections${qs}`);
   }
 
   async createCollection(
     name: string,
     description?: string,
+    opts?: CreateCollectionOptions,
   ): Promise<ApiEnvelope<MisciteCollection>> {
-    return this.request("POST", "/collections", {
-      name,
-      description,
-    });
+    const body: Record<string, unknown> = { name };
+    if (description !== undefined) body.description = description;
+    if (opts?.zotero_collection_key) {
+      body.zotero_collection_key = opts.zotero_collection_key;
+    }
+    if (opts?.force_relink !== undefined) {
+      body.force_relink = opts.force_relink;
+    }
+    if (opts?.allow_resurrect !== undefined) {
+      body.allow_resurrect = opts.allow_resurrect;
+    }
+    return this.request("POST", "/collections", body);
   }
 
   async updateCollection(
     id: number,
-    fields: Partial<MisciteCollection>,
+    fields: UpdateCollectionRequest,
   ): Promise<ApiEnvelope<MisciteCollection>> {
     return this.request("PUT", `/collections/${id}`, fields);
   }
 
-  async deleteCollection(id: number): Promise<{ ok: boolean }> {
+  async deleteCollection(id: number): Promise<DeleteResponse> {
     return this.request("DELETE", `/collections/${id}`);
   }
 
   async setItemCollections(
     itemId: number,
     collectionIds: number[],
-  ): Promise<{ ok: boolean; collection_ids?: number[] }> {
+  ): Promise<SetItemCollectionsResponse> {
     return this.request("POST", `/items/${itemId}/collections`, {
       collection_ids: collectionIds,
     });
@@ -417,7 +523,7 @@ export class MisciteApiClient {
     return response.response as ApiEnvelope<MisciteFile>;
   }
 
-  async deleteFile(fileId: number): Promise<{ ok: boolean }> {
+  async deleteFile(fileId: number): Promise<DeleteResponse> {
     return this.request("DELETE", `/files/${fileId}`);
   }
 }

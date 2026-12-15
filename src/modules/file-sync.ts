@@ -296,6 +296,18 @@ export interface PullFilesResult {
 export interface PushFilesResult {
   uploaded: number;
   errors: number;
+  maxUpdatedAt: string;
+}
+
+function pickNewerTimestamp(current: string, candidate?: string): string {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  const curMs = Date.parse(current);
+  const candMs = Date.parse(candidate);
+  if (!isNaN(candMs) && (isNaN(curMs) || candMs > curMs)) {
+    return candidate;
+  }
+  return current;
 }
 
 /**
@@ -547,6 +559,7 @@ export async function pushFiles(
 
   let uploaded = 0;
   let errors = 0;
+  let maxUpdatedAt = "";
 
   // Skip listing remote files and hashing if every non-deleted attachment is
   // already mapped in fileKeyMap.
@@ -561,7 +574,7 @@ export async function pushFiles(
     localAttKeys.length === 0 || localAttKeys.every((k) => reverseMap[k]);
   if (allLocalMapped) {
     setFileKeyMap(fileKeyMap);
-    return { uploaded, errors };
+    return { uploaded, errors, maxUpdatedAt };
   }
 
   // Read & hash syncable local attachments ONCE (pre-checking extension + 50 MiB)
@@ -592,7 +605,7 @@ export async function pushFiles(
 
   if (eligibleUnmapped.length === 0) {
     setFileKeyMap(fileKeyMap);
-    return { uploaded, errors };
+    return { uploaded, errors, maxUpdatedAt };
   }
 
   // Fetch existing remote files for dedup by hash and filename
@@ -707,6 +720,10 @@ export async function pushFiles(
       );
 
       if (response.data) {
+        maxUpdatedAt = pickNewerTimestamp(
+          maxUpdatedAt,
+          response.item_updated_at || response.server_time,
+        );
         fileKeyMap[`m${response.data.id}`] = {
           key: la.key,
           sha256: response.data.sha256 || la.sha256 || null,
@@ -730,7 +747,11 @@ export async function pushFiles(
         // Remove the stale remote row that this upload supersedes.
         if (stale && stale.id !== response.data.id) {
           try {
-            await api.deleteFile(stale.id);
+            const delResp = await api.deleteFile(stale.id);
+            maxUpdatedAt = pickNewerTimestamp(
+              maxUpdatedAt,
+              delResp?.item_updated_at || delResp?.server_time,
+            );
             delete fileKeyMap[`m${stale.id}`];
             if (
               stale.sha256 &&
@@ -774,7 +795,7 @@ export async function pushFiles(
   if (skippedChanged) {
     setSkippedFileHashes(skippedFileHashes);
   }
-  return { uploaded, errors };
+  return { uploaded, errors, maxUpdatedAt };
 }
 
 async function _importAttachment(

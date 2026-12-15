@@ -274,9 +274,22 @@ function _setupAutoSync(): void {
   }
 }
 
+function _isZoteroBuiltInSyncRunning(): boolean {
+  try {
+    const syncObj = (
+      Zotero as unknown as {
+        Sync?: { Runner?: { syncInProgress?: boolean } };
+      }
+    ).Sync;
+    return Boolean(syncObj?.Runner?.syncInProgress);
+  } catch {
+    return false;
+  }
+}
+
 async function _resetAndSync(): Promise<void> {
   if (syncInProgress) {
-    ztoolkit.log("Sync already in progress; skipping Full Re-sync reset.");
+    ztoolkit.log("Sync already in progress; skipping Full Re-sync.");
     _showToast(getString("sync-already-running"), 4000);
     return;
   }
@@ -284,21 +297,10 @@ async function _resetAndSync(): Promise<void> {
     _showToast(getString("sync-no-token"), 5000);
     return;
   }
-  ztoolkit.log("Resetting sync state for full re-sync...");
-  setPref("lastSyncTime", "");
-  setPref("pushWatermark", "");
-  setPref("itemKeyMap", "{}");
-  setPref("collectionKeyMap", "{}");
-  setPref("collectionMetaMap", "{}");
-  setPref("fileKeyMap", "{}");
-  setPref("noteKeyMap", "{}");
-  setPref("deleteQueue", "[]");
-  setPref("retryPullIds", "[]");
-  setPref("retryPushKeys", "[]");
-  setPref("dirtyCollectionItemKeys", "[]");
-  setPref("skippedFileHashes", "{}");
-  setLastSyncStatus(null);
-  await _triggerSync({ forceNotify: true });
+  ztoolkit.log(
+    "Starting safe Full Re-sync (preserving keymaps, 3-way snapshots & pending local deletes)...",
+  );
+  await _triggerSync({ forceNotify: true, fullResync: true });
 }
 
 export function showToast(text: string, closeMs: number): boolean {
@@ -325,7 +327,11 @@ function _showToast(text: string, closeMs: number): void {
 }
 
 async function _triggerSync(
-  opts: { forceNotify?: boolean } = {},
+  opts: {
+    forceNotify?: boolean;
+    fullResync?: boolean;
+    deferCount?: number;
+  } = {},
 ): Promise<void> {
   if (!syncEngine) return;
   if (!_getTrimmedToken()) {
@@ -342,11 +348,34 @@ async function _triggerSync(
     }
     return;
   }
+  // Avoid racing with Zotero's built-in Sync on background/startup triggers
+  // (defer up to 4 times x 15s = 60s so Zotero Sync settles first).
+  const deferCount = opts.deferCount ?? 0;
+  if (!opts.forceNotify && _isZoteroBuiltInSyncRunning() && deferCount < 4) {
+    ztoolkit.log(
+      `Zotero Sync in progress; deferring miscite sync by 15s` +
+        ` (attempt ${deferCount + 1}/4)`,
+    );
+    cancelTimer(addon.data.startupTimer, false);
+    addon.data.startupTimer = createBackgroundTimer(
+      () => {
+        addon.data.startupTimer = null;
+        _triggerSync({ ...opts, deferCount: deferCount + 1 });
+      },
+      15_000,
+      false,
+    );
+    return;
+  }
   syncInProgress = true;
   notifySyncStateListeners();
   try {
-    ztoolkit.log("Starting sync...");
-    const result = await syncEngine.sync();
+    ztoolkit.log(
+      opts.fullResync ? "Starting safe Full Re-sync..." : "Starting sync...",
+    );
+    const result = await syncEngine.sync(undefined, {
+      fullResync: Boolean(opts.fullResync),
+    });
     consecutiveAuthFailures = 0; // reset on success
     setLastSyncStatus({
       at: new Date().toISOString(),

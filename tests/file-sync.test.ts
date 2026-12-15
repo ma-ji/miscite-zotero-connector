@@ -283,19 +283,25 @@ describe("file-sync hardening (allowlist, 50 MiB, single-read, replace, sanitize
             source: "upload",
             created_at: "2026-06-01T12:00:00Z",
           },
-          server_time: "2026-06-01T12:00:00Z",
+          item_updated_at: "2026-06-01T12:00:01Z",
+          server_time: "2026-06-01T12:00:01Z",
           has_more: false,
         };
       },
       deleteFile: async (id: number) => {
         deletedIds.push(id);
-        return { ok: true };
+        return {
+          ok: true,
+          item_updated_at: "2026-06-01T12:00:02Z",
+          server_time: "2026-06-01T12:00:02Z",
+        };
       },
     });
 
     const res = await pushFiles(api, 1, parent as unknown as Zotero.Item);
     assert.equal(res.errors, 0);
     assert.equal(res.uploaded, 1);
+    assert.equal(res.maxUpdatedAt, "2026-06-01T12:00:02Z");
     assert.deepEqual(uploadedBytes, editedBytes);
     assert.deepEqual(deletedIds, [10]);
     assert.equal(getFileEntryKey(getFileKeyMap()["m11"]), "ATT_EDITED");

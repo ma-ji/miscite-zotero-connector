@@ -2,23 +2,30 @@ import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
   SyncEngine,
+  floorToWholeSecondsMs,
   getEffectiveModifiedDate,
   parseZoteroUtcDate,
 } from "../src/modules/sync-engine";
 import {
   MisciteApiClient,
   type ApiEnvelope,
+  type CreateItemRequest,
   type MisciteCollection,
   type MisciteFile,
   type MisciteItem,
+  type UpdateItemRequest,
 } from "../src/modules/miscite-api";
 import {
   getDeleteQueue,
   getDirtyCollectionItemKeys,
   getFileEntryKey,
   getFileKeyMap,
+  getItemSyncSnapshot,
   getKeyMap,
   getNoteKeyMap,
+  getPendingZoteroColKeys,
+  getPendingZoteroKeys,
+  getRestoredItemKeys,
   getRetryPullIds,
   getRetryPushKeys,
 } from "../src/modules/sync-state";
@@ -105,13 +112,23 @@ function makeStubApi(
       server_time: "2026-06-01T12:00:00Z",
       has_more: false,
     }),
-    createItem: async (item: Partial<MisciteItem>) => ({
-      data: makeServerItem({ id: 500, title: item.title ?? "Created" }),
+    createItem: async (item: CreateItemRequest) => ({
+      data: makeServerItem({
+        id: 500,
+        title: item.title ?? "Created",
+        collection_ids: item.collection_ids ?? [],
+        zotero_item_key: item.zotero_item_key ?? null,
+      }),
       server_time: "2026-06-01T12:00:00Z",
       has_more: false,
     }),
-    updateItem: async (id: number, fields: Partial<MisciteItem>) => ({
-      data: makeServerItem({ id, title: fields.title ?? "Updated" }),
+    updateItem: async (id: number, fields: UpdateItemRequest) => ({
+      data: makeServerItem({
+        id,
+        title: fields.title ?? "Updated",
+        collection_ids: fields.collection_ids ?? [],
+        zotero_item_key: fields.zotero_item_key ?? null,
+      }),
       server_time: "2026-06-01T12:00:00Z",
       has_more: false,
     }),
@@ -726,7 +743,8 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     env.setPref("pushWatermark", "2026-05-01T00:00:00Z");
 
     let page = 0;
-    let putCalls = 0;
+    const sync1PutPayloads: UpdateItemRequest[] = [];
+    let sync2PutCalls = 0;
     const api = makeStubApi({
       listItems: async (_since?: string, cursor?: string) => {
         page++;
@@ -760,10 +778,10 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
           next_cursor: undefined,
         };
       },
-      updateItem: async () => {
-        putCalls++;
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        sync1PutPayloads.push(fields);
         return {
-          data: makeServerItem({ id: 101 }),
+          data: makeServerItem({ id, zotero_item_key: fields.zotero_item_key }),
           server_time: "2026-06-01T12:06:00Z",
           has_more: false,
         };
@@ -776,6 +794,11 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     assert.equal(r1.created, 2);
     assert.equal(page, 2);
     assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:00Z");
+    // Sync 1 PUTs were strictly silent zotero_item_key bindings (no metadata pushes)
+    assert.equal(sync1PutPayloads.length, 2);
+    for (const payload of sync1PutPayloads) {
+      assert.deepEqual(Object.keys(payload), ["zotero_item_key"]);
+    }
 
     // Sync 2 returns empty delta: items created during Sync 1 must NOT re-push
     const api2 = makeStubApi({
@@ -785,7 +808,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
         has_more: false,
       }),
       updateItem: async () => {
-        putCalls++;
+        sync2PutCalls++;
         return {
           data: makeServerItem({ id: 101 }),
           server_time: "2026-06-01T12:15:00Z",
@@ -795,7 +818,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     });
     const r2 = await engine.sync(api2);
     assert.equal(r2.errors, 0);
-    assert.equal(putCalls, 0);
+    assert.equal(sync2PutCalls, 0);
   });
 
   it("handles Readlist, Own publications (read-only), local system rename/delete, and Readlist subcollections without freezing pushWatermark", async () => {
@@ -845,7 +868,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     env.setPref("itemKeyMap", JSON.stringify({ m88: "SUB_ITEM" }));
 
     const pushedColCreates: string[] = [];
-    const pushedColUpdates: number[] = [];
+    const pushedSystemRenames: number[] = [];
     let sentCollectionIds: number[] = [];
 
     const api = makeStubApi({
@@ -880,14 +903,37 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
         pushedColCreates.push(name);
         throw new Error(`Should not push reserved collection: ${name}`);
       },
-      updateCollection: async (id: number) => {
-        pushedColUpdates.push(id);
-        throw new Error(`Should not PUT system collection: ${id}`);
+      updateCollection: async (
+        id: number,
+        fields: Partial<MisciteCollection>,
+      ) => {
+        // Silent zotero_collection_key binding is allowed on system collections;
+        // name/description edits must NEVER be sent for system collections.
+        if (fields.name !== undefined || fields.description !== undefined) {
+          pushedSystemRenames.push(id);
+          throw new Error(`Should not rename system collection: ${id}`);
+        }
+        return {
+          data: makeServerCollection({
+            id,
+            zotero_collection_key: fields.zotero_collection_key ?? null,
+          }),
+          server_time: "2026-06-01T12:00:00Z",
+          has_more: false,
+        };
       },
-      setItemCollections: async (_id: number, colIds: number[]) => {
-        sentCollectionIds = colIds;
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        sentCollectionIds = fields.collection_ids ?? [];
         // Server authoritatively keeps Own publications (3) alongside Readlist (2)
-        return { ok: true, collection_ids: [2, 3] };
+        return {
+          data: makeServerItem({
+            id,
+            title: fields.title ?? "Subfolder Paper",
+            collection_ids: [2, 3],
+          }),
+          server_time: "2026-06-01T12:00:00Z",
+          has_more: false,
+        };
       },
     });
 
@@ -900,8 +946,8 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     assert.equal(getDeleteQueue().length, 0);
     // Neither Readlist rename, Readlist/To Skim, nor reading_list were sent to API
     assert.deepEqual(pushedColCreates, []);
-    assert.deepEqual(pushedColUpdates, []);
-    // Item under Readlist / To Skim pushed Readlist (2) and excluded locked Own publications (3)
+    assert.deepEqual(pushedSystemRenames, []);
+    // Item under Readlist / To Skim atomically pushed Readlist (2) and excluded locked Own publications (3)
     assert.deepEqual(sentCollectionIds, [2]);
     // Server's authoritative [2, 3] preserved Own publications locally
     assert.ok(item.getCollections().includes(localReadlist.id));
@@ -956,25 +1002,31 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
         server_time: "2026-06-01T13:00:00Z",
         has_more: false,
       }),
-      createItem: async (item: Partial<MisciteItem>) => {
+      createItem: async (item: CreateItemRequest) => {
         createdTitles.push(item.title ?? "");
+        assert.equal(item.collection_mode, "replace");
+        setColCalls.push({ id: 501, cols: item.collection_ids ?? [] });
         return {
-          data: makeServerItem({ id: 501, title: item.title ?? "" }),
+          data: makeServerItem({
+            id: 501,
+            title: item.title ?? "",
+            collection_ids: item.collection_ids ?? [],
+          }),
           server_time: "2026-06-01T13:00:00Z",
           has_more: false,
         };
       },
-      updateItem: async (id: number) => {
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
         updatedIds.push(id);
+        setColCalls.push({ id, cols: fields.collection_ids ?? [] });
         return {
-          data: makeServerItem({ id }),
+          data: makeServerItem({
+            id,
+            collection_ids: fields.collection_ids ?? [],
+          }),
           server_time: "2026-06-01T13:00:00Z",
           has_more: false,
         };
-      },
-      setItemCollections: async (id: number, cols: number[]) => {
-        setColCalls.push({ id, cols });
-        return { ok: true, collection_ids: cols };
       },
     });
 
@@ -1305,5 +1357,1413 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     );
     assert.equal(z2.deleted, false);
     assert.equal(z3.deleted, false);
+  });
+});
+
+describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collection self-healing", () => {
+  let env: MockZoteroEnv;
+  let rootColId: number;
+
+  beforeEach(() => {
+    env = new MockZoteroEnv();
+    env.installGlobals();
+    const root = env.addCollection({ key: "Q4IMJV8T", name: "miscite.review" });
+    rootColId = root.id;
+    env.setPref("rootCollectionId", rootColId);
+  });
+
+  it("never reverts a local or Zotero-Synced collection move when server enrichment bumps updated_at without changing collections_updated_at", async () => {
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "COLA0001",
+      name: "ColA",
+      parentKey: root.key,
+    });
+    const colB = env.addCollection({
+      key: "COLB0002",
+      name: "ColB",
+      parentKey: root.key,
+    });
+    const localItem = env.addItem({
+      key: "ITEM0050",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Mirror Paper", abstractNote: "" },
+      collections: [root.id, colB.id],
+    });
+    await root.addItem(localItem.id);
+    await colB.addItem(localItem.id);
+
+    // Baseline snapshot says last sync had [ColA (20)] at T1.
+    // Zotero Sync moved item to ColB (21) while this PC was closed (so NO live
+    // dirtyCollectionItemKeys entry exists!).
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("itemKeyMap", JSON.stringify({ m50: "ITEM0050" }));
+    env.setPref(
+      "collectionKeyMap",
+      JSON.stringify({ m20: "COLA0001", m21: "COLB0002" }),
+    );
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m50: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [20],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+        },
+      }),
+    );
+
+    const pushedUpdates: UpdateItemRequest[] = [];
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 10, name: "Unfiled" }),
+          makeServerCollection({
+            id: 20,
+            name: "ColA",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0001",
+          }),
+          makeServerCollection({
+            id: 21,
+            name: "ColB",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLB0002",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [
+          makeServerItem({
+            id: 50,
+            title: "Mirror Paper",
+            abstract: "Enriched abstract from OpenAlex",
+            zotero_item_key: "ITEM0050",
+            collection_ids: [20], // Server still has old ColA!
+            updated_at: "2026-06-01T11:30:00Z", // Bumped by enrichment!
+            collections_updated_at: "2026-06-01T10:00:00Z", // Unchanged!
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        pushedUpdates.push(fields);
+        return {
+          data: makeServerItem({
+            id,
+            title: "Mirror Paper",
+            abstract: "Enriched abstract from OpenAlex",
+            zotero_item_key: "ITEM0050",
+            collection_ids: fields.collection_ids ?? [21],
+            updated_at: "2026-06-01T12:00:05Z",
+            collections_updated_at: "2026-06-01T12:00:05Z",
+          }),
+          server_time: "2026-06-01T12:00:05Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    // Abstract from server enrichment WAS pulled cleanly
+    assert.equal(
+      localItem.getField("abstractNote"),
+      "Enriched abstract from OpenAlex",
+    );
+    // Item stayed in ColB and was NEVER reverted back to ColA
+    assert.equal(localItem.getCollections().includes(colB.id), true);
+    assert.equal(localItem.getCollections().includes(colA.id), false);
+    // Phase 4 pushed ONLY the collection move [21] atomically
+    assert.equal(pushedUpdates.length, 1);
+    assert.deepEqual(pushedUpdates[0].collection_ids, [21]);
+    // lastSyncTime advanced past server write timestamp (zero self-echo!)
+    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:05Z");
+    assert.deepEqual(getItemSyncSnapshot()["m50"]?.collectionIds, [21]);
+  });
+
+  it("reconciles missing/trashed mapped items as deletes in Phase 1 instead of recreating them, and honors 410 Gone & explicit Trash restores", async () => {
+    const root = env.collections.get(rootColId)!;
+    // m100 was purged/merged via Zotero Sync (not in env.items, empty deleteQueue!)
+    // m101 is in Zotero Trash (deleted=true, empty deleteQueue!)
+    const trashedItem = env.addItem({
+      key: "TRASH101",
+      deleted: true,
+      fields: { title: "Trashed Offline" },
+    });
+    // m102 was deleted on server (PUT gets 410 Gone)
+    const serverDeletedItem = env.addItem({
+      key: "SDEL0102",
+      dateModified: "2026-06-01 11:00:00",
+      fields: { title: "Deleted On Server" },
+      collections: [root.id],
+    });
+    await root.addItem(serverDeletedItem.id);
+    // Unmapped lagging copy on PC-B whose zotero_item_key was tombstoned on PC-A (POST gets 410 Gone)
+    const laggingCopy = env.addItem({
+      key: "LAG00103",
+      dateModified: "2026-06-01 09:00:00",
+      fields: { title: "Lagging PC-B Copy" },
+      collections: [root.id],
+    });
+    await root.addItem(laggingCopy.id);
+    // Explicitly restored from local Trash -> sends allow_resurrect: true
+    const restoredItem = env.addItem({
+      key: "REST0104",
+      dateModified: "2026-06-01 11:30:00",
+      fields: { title: "Explicitly Restored" },
+      collections: [root.id],
+    });
+    await root.addItem(restoredItem.id);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({
+        m100: "PURGED10",
+        m101: trashedItem.key,
+        m102: serverDeletedItem.key,
+      }),
+    );
+    env.setPref("restoredItemKeys", JSON.stringify(["REST0104"]));
+
+    const deletedOnServer: number[] = [];
+    const postPayloads: CreateItemRequest[] = [];
+    const api = makeStubApi({
+      deleteItem: async (id: number) => {
+        deletedOnServer.push(id);
+        return {
+          ok: true,
+          already_deleted: id === 100,
+          server_time: "2026-06-01T12:00:01Z",
+        };
+      },
+      listItems: async () => ({
+        // Even if server echoed m100 (or had nothing), m100/m101 are already deleted
+        data: [],
+        server_time: "2026-06-01T12:00:02Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number) => {
+        if (id === 102) {
+          const err = new Error("HTTP 410") as Error & { status: number };
+          err.status = 410;
+          throw err;
+        }
+        return {
+          data: makeServerItem({ id }),
+          server_time: "2026-06-01T12:00:03Z",
+          has_more: false,
+        };
+      },
+      createItem: async (body: CreateItemRequest) => {
+        postPayloads.push(body);
+        if (body.zotero_item_key === "LAG00103") {
+          const err = new Error("HTTP 410") as Error & { status: number };
+          err.status = 410;
+          throw err;
+        }
+        return {
+          data: makeServerItem({
+            id: 504,
+            title: body.title ?? "",
+            zotero_item_key: body.zotero_item_key,
+          }),
+          server_time: "2026-06-01T12:00:04Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    // Both missing m100 and trashed m101 propagated DELETE to server in Phase 1
+    assert.deepEqual(
+      deletedOnServer.sort((a, b) => a - b),
+      [100, 101],
+    );
+    assert.equal(getKeyMap("itemKeyMap")["m100"], undefined);
+    assert.equal(getKeyMap("itemKeyMap")["m101"], undefined);
+    // 410 on PUT (m102) and POST (LAG00103) trashed local items cleanly without freezing watermark
+    assert.equal(serverDeletedItem.deleted, true);
+    assert.equal(laggingCopy.deleted, true);
+    assert.equal(getKeyMap("itemKeyMap")["m102"], undefined);
+    // Explicitly restored item sent allow_resurrect=true and cleared restoredItemKeys
+    const restoredPost = postPayloads.find(
+      (p) => p.zotero_item_key === "REST0104",
+    );
+    assert.equal(restoredPost?.allow_resurrect, true);
+    assert.equal(getKeyMap("itemKeyMap")["m504"], "REST0104");
+    assert.deepEqual(getRestoredItemKeys(), []);
+    // pushWatermark advanced cleanly (not frozen!) and floored to whole seconds
+    const pw = env.getPref("pushWatermark") as string;
+    assert.notEqual(pw, "2026-06-01T10:00:00.000Z");
+    assert.equal(pw.endsWith(".000Z"), true);
+    assert.equal(floorToWholeSecondsMs(1700000000999), 1700000000000);
+  });
+
+  it("mirrors removal from miscite.review root+subcollections only when snapshot.inRoot is true and not solely Own publications", async () => {
+    const root = env.collections.get(rootColId)!;
+    const personal = env.addCollection({
+      key: "PERS0001",
+      name: "Personal Folder",
+    });
+
+    // Item A: previously inRoot=true, user removed from miscite.review completely
+    const removedItem = env.addItem({
+      key: "REM00001",
+      fields: { title: "Removed From Miscite" },
+      collections: [personal.id],
+    });
+    await personal.addItem(removedItem.id);
+
+    // Item B: solely Own publications (server-managed) -> must NOT delete
+    const ownPubItem = env.addItem({
+      key: "OWNP0002",
+      fields: { title: "My Verified Paper" },
+      collections: [personal.id],
+    });
+    await personal.addItem(ownPubItem.id);
+
+    // Item C: legacy v0.2.0 item with NO snapshot -> must NOT delete
+    const legacyItem = env.addItem({
+      key: "LEG00003",
+      fields: { title: "Legacy Unrooted Item" },
+      collections: [personal.id],
+    });
+    await personal.addItem(legacyItem.id);
+
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({ m1: "REM00001", m2: "OWNP0002", m3: "LEG00003" }),
+    );
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m1: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [20],
+          localModifiedMs: 0,
+          populatedFields: [],
+          inRoot: true,
+          isOwnPublication: false,
+        },
+        m2: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [],
+          localModifiedMs: 0,
+          populatedFields: [],
+          inRoot: true,
+          isOwnPublication: true,
+        },
+      }),
+    );
+
+    const deletedIds: number[] = [];
+    const api = makeStubApi({
+      deleteItem: async (id: number) => {
+        deletedIds.push(id);
+        return { ok: true, server_time: "2026-06-01T12:00:00Z" };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    assert.deepEqual(deletedIds, [1]);
+    // Personal Zotero copy stays alive outside miscite.review
+    assert.equal(removedItem.deleted, false);
+    assert.equal(getKeyMap("itemKeyMap")["m1"], undefined);
+    // Own publications and legacy items survived and were adopted into rootCol
+    assert.equal(getKeyMap("itemKeyMap")["m2"], "OWNP0002");
+    assert.equal(getKeyMap("itemKeyMap")["m3"], "LEG00003");
+    assert.equal(root.hasItem(legacyItem.id), true);
+  });
+
+  it("defers in-flight Zotero-Synced keys on PC-B and rolls back speculative duplicates on CAS 409 with skipDeleteLog", async () => {
+    env.zoteroSyncUserID = 12345;
+    env.zoteroSyncUsername = "researcher";
+
+    const api1 = makeStubApi({
+      listItems: async () => ({
+        data: [
+          // Item 200: PC-A already bound KEY_PCA, not yet delivered by Zotero Sync
+          makeServerItem({
+            id: 200,
+            title: "In-Flight From PC-A",
+            zotero_item_key: "KEY_PCA1",
+          }),
+          // Item 201: Brand-new web item (null key); PC-A wins CAS race milliseconds earlier
+          makeServerItem({
+            id: 201,
+            title: "Simultaneous Race Item",
+            zotero_item_key: null,
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number) => {
+        if (id === 201) {
+          const err = new Error("HTTP 409") as Error & {
+            status: number;
+            body: Record<string, unknown>;
+          };
+          err.status = 409;
+          err.body = {
+            detail: "Already claimed",
+            existing_zotero_item_key: "KEY_PCA2",
+          };
+          throw err;
+        }
+        return {
+          data: makeServerItem({ id }),
+          server_time: "2026-06-01T12:00:00Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const r1 = await engine.sync(api1);
+
+    assert.equal(r1.errors, 0);
+    // Zero duplicates created in Zotero!
+    assert.equal(r1.created, 0);
+    assert.equal(env.items.size, 0);
+    // Both items deferred cleanly in pendingZoteroKeys, and lastSyncTime STILL advanced!
+    assert.deepEqual(getPendingZoteroKeys(), {
+      m200: "KEY_PCA1",
+      m201: "KEY_PCA2",
+    });
+    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:00Z");
+
+    // Now Zotero Sync delivers KEY_PCA1 to PC-B!
+    const delivered = env.addItem({
+      key: "KEY_PCA1",
+      fields: { title: "In-Flight From PC-A" },
+    });
+    const getItemCalls: number[] = [];
+    const api2 = makeStubApi({
+      listItems: async () => ({
+        data: [],
+        server_time: "2026-06-01T12:05:00Z",
+        has_more: false,
+      }),
+      getItem: async (id: number) => {
+        getItemCalls.push(id);
+        return {
+          data: makeServerItem({
+            id,
+            title: "In-Flight From PC-A",
+            zotero_item_key: "KEY_PCA1",
+          }),
+          server_time: "2026-06-01T12:05:00Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const r2 = await engine.sync(api2);
+    assert.equal(r2.errors, 0);
+    assert.deepEqual(getItemCalls, [200]);
+    assert.equal(getKeyMap("itemKeyMap")["m200"], delivered.key);
+    assert.deepEqual(getPendingZoteroKeys(), { m201: "KEY_PCA2" });
+  });
+
+  it("self-heals all 5 live Bug Report id=6 duplicate-collection cases, duplicate roots, and prevents _pushCollections map-flip", async () => {
+    const root = env.collections.get(rootColId)!;
+    // Duplicate top-level miscite.review root from concurrent 2-PC first run
+    const twinRoot = env.addCollection({
+      key: "Z999ROOT",
+      name: "miscite.review",
+    });
+    const twinRootItem = env.addItem({
+      key: "TWINROOT",
+      fields: { title: "Item in Twin Root" },
+    });
+    await twinRoot.addItem(twinRootItem.id);
+
+    // Helper to create items quickly
+    const mkItem = (k: string) =>
+      env.addItem({ key: k, fields: { title: `Paper ${k}` } });
+    const i1 = mkItem("I0000001");
+    const i2 = mkItem("I0000002");
+    const i3 = mkItem("I0000003");
+    const i4 = mkItem("I0000004");
+    const i5 = mkItem("I0000005");
+
+    // Case 1: llm_prosoc_attn + nested _to-verify twins (MNE8F6FF/PCWBW6GX & FA6YF43I/97HSVRYL)
+    const llm1 = env.addCollection({
+      key: "MNE8F6FF",
+      name: "llm_prosoc_attn",
+      parentKey: root.key,
+    });
+    const toVer1 = env.addCollection({
+      key: "PCWBW6GX",
+      name: "_to-verify",
+      parentKey: llm1.key,
+    });
+    const llm2 = env.addCollection({
+      key: "FA6YF43I",
+      name: "llm_prosoc_attn",
+      parentKey: root.key,
+    });
+    const toVer2 = env.addCollection({
+      key: "97HSVRYL",
+      name: "_to-verify",
+      parentKey: llm2.key,
+    });
+    await llm1.addItems([i1.id, i2.id]);
+    await llm2.addItems([i1.id, i2.id]);
+    await toVer1.addItem(i1.id);
+    await toVer2.addItem(i2.id);
+
+    // Case 2: npo_wayback populated twins (37YZQQHU & KCUV3QHS)
+    const npo1 = env.addCollection({
+      key: "37YZQQHU",
+      name: "npo_wayback",
+      parentKey: root.key,
+    });
+    const npo2 = env.addCollection({
+      key: "KCUV3QHS",
+      name: "npo_wayback",
+      parentKey: root.key,
+    });
+    await npo1.addItems([i1.id, i3.id]);
+    await npo2.addItems([i1.id, i3.id]);
+
+    // Case 3: platform_validity populated (ERH7QZU5) vs empty (7W6L37RF)
+    const platPop = env.addCollection({
+      key: "ERH7QZU5",
+      name: "platform_validity",
+      parentKey: root.key,
+    });
+    const platEmpty = env.addCollection({
+      key: "7W6L37RF",
+      name: "platform_validity",
+      parentKey: root.key,
+    });
+    await platPop.addItems([i1.id, i2.id]);
+
+    // Case 4: prosocial_ai populated (UYESPEFM) vs empty (833EA54K)
+    const prosPop = env.addCollection({
+      key: "UYESPEFM",
+      name: "prosocial_ai",
+      parentKey: root.key,
+    });
+    const prosEmpty = env.addCollection({
+      key: "833EA54K",
+      name: "prosocial_ai",
+      parentKey: root.key,
+    });
+    await prosPop.addItem(i3.id);
+
+    // Case 5: Readlist (VV3R2UM9) vs lowercase readlist (LNGW5SDG) with unique item i5
+    const readUpper = env.addCollection({
+      key: "VV3R2UM9",
+      name: "Readlist",
+      parentKey: root.key,
+    });
+    const readLower = env.addCollection({
+      key: "LNGW5SDG",
+      name: "readlist",
+      parentKey: root.key,
+    });
+    await readUpper.addItems([i1.id, i4.id]);
+    await readLower.addItems([i1.id, i5.id]);
+
+    // Case 6: Extra unmapped folder whose server POST idempotently returns m20 (map-flip guard!)
+    const extraAlias = env.addCollection({
+      key: "ALIAS999",
+      name: "npo_wayback_alias",
+      parentKey: root.key,
+    });
+    await extraAlias.addItem(i4.id);
+
+    env.setPref("pushWatermark", "2026-06-01T12:00:00.000Z");
+
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({
+            id: 1,
+            name: "Unfiled",
+            is_default: true,
+            is_system: true,
+            is_membership_locked: true,
+          }),
+          makeServerCollection({
+            id: 2,
+            name: "Readlist",
+            is_default: false,
+            is_system: true,
+            is_membership_locked: false,
+          }),
+          makeServerCollection({
+            id: 10,
+            name: "llm_prosoc_attn",
+            is_default: false,
+            is_system: false,
+          }),
+          makeServerCollection({
+            id: 11,
+            name: "llm_prosoc_attn / _to-verify",
+            is_default: false,
+            is_system: false,
+          }),
+          makeServerCollection({
+            id: 20,
+            name: "npo_wayback",
+            is_default: false,
+            is_system: false,
+          }),
+          makeServerCollection({
+            id: 30,
+            name: "platform_validity",
+            is_default: false,
+            is_system: false,
+          }),
+          makeServerCollection({
+            id: 40,
+            name: "prosocial_ai",
+            is_default: false,
+            is_system: false,
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      createCollection: async (name: string) => {
+        if (name === "npo_wayback_alias") {
+          // Simulate server idempotently returning existing m20
+          return {
+            data: makeServerCollection({
+              id: 20,
+              name: "npo_wayback",
+              is_default: false,
+              is_system: false,
+            }),
+            server_time: "2026-06-01T12:00:00Z",
+            has_more: false,
+          };
+        }
+        return {
+          data: makeServerCollection({
+            id: 99,
+            name,
+            is_default: false,
+            is_system: false,
+          }),
+          server_time: "2026-06-01T12:00:00Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+    assert.equal(res.errors, 0);
+
+    const liveCols = Array.from(env.collections.values()).filter(
+      (c) => !c.deleted,
+    );
+    // 1. Only ONE miscite.review root survived, and twinRoot's item was preserved
+    assert.equal(
+      liveCols.filter((c) => c.name.toLowerCase() === "miscite.review").length,
+      1,
+    );
+    assert.equal(root.hasItem(twinRootItem.id), true);
+    assert.equal(twinRoot.deleted, true);
+
+    // 2. Every duplicate group collapsed to exactly 1 canonical folder
+    const countByNorm = (n: string) =>
+      liveCols.filter((c) => c.name.toLowerCase() === n.toLowerCase()).length;
+    assert.equal(countByNorm("llm_prosoc_attn"), 1);
+    assert.equal(countByNorm("_to-verify"), 1);
+    assert.equal(countByNorm("npo_wayback"), 1);
+    assert.equal(countByNorm("platform_validity"), 1);
+    assert.equal(countByNorm("prosocial_ai"), 1);
+    assert.equal(countByNorm("readlist"), 1);
+
+    // 3. Nested _to-verify preserved BOTH i1 and i2 under surviving llm_prosoc_attn
+    const survivingToVer = liveCols.find((c) => c.name === "_to-verify")!;
+    assert.equal(survivingToVer.hasItem(i1.id), true);
+    assert.equal(survivingToVer.hasItem(i2.id), true);
+
+    // 4. Populated folders beat empty twins
+    assert.equal(platEmpty.deleted, true);
+    assert.equal(platPop.deleted, false);
+    assert.equal(prosEmpty.deleted, true);
+    assert.equal(prosPop.deleted, false);
+
+    // 5. Canonical Readlist beat lowercase readlist and absorbed i5
+    assert.equal(readLower.deleted, true);
+    assert.equal(readUpper.deleted, false);
+    assert.equal(readUpper.name, "Readlist");
+    assert.equal(readUpper.hasItem(i5.id), true);
+
+    // 6. _pushCollections map-flip guard merged extraAlias into npo1 instead of flipping m20
+    assert.equal(extraAlias.deleted, true);
+    assert.equal(npo1.hasItem(i4.id), true);
+    assert.equal(getKeyMap("collectionKeyMap")["m20"], "37YZQQHU");
+  });
+
+  it("does not revert child subcollections into a recreated old parent when renaming a parent collection locally", async () => {
+    const root = env.collections.get(rootColId)!;
+    // User renamed Parent -> NewParent at 11:00; Child.dateModified stayed at 08:00!
+    const parentCol = env.addCollection({
+      key: "PAR00010",
+      name: "NewParent",
+      parentKey: root.key,
+      dateModified: "2026-06-01 11:00:00",
+    });
+    const childCol = env.addCollection({
+      key: "CHD00011",
+      name: "Child",
+      parentKey: parentCol.key,
+      dateModified: "2026-06-01 08:00:00",
+    });
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref(
+      "collectionKeyMap",
+      JSON.stringify({ m10: "PAR00010", m11: "CHD00011" }),
+    );
+    env.setPref(
+      "collectionSyncSnapshot",
+      JSON.stringify({
+        m10: { path: "Parent", serverUpdatedAt: "2026-06-01T09:00:00Z" },
+        m11: {
+          path: "Parent / Child",
+          serverUpdatedAt: "2026-06-01T09:00:00Z",
+        },
+      }),
+    );
+
+    const pushedRenames: Array<{ id: number; name?: string }> = [];
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Parent",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "PAR00010",
+            updated_at: "2026-06-01T09:00:00Z",
+          }),
+          makeServerCollection({
+            id: 11,
+            name: "Parent / Child",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "CHD00011",
+            // Server updated_at (09:00) > Child.dateModified (08:00)!
+            updated_at: "2026-06-01T09:00:00Z",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      updateCollection: async (
+        id: number,
+        fields: Partial<MisciteCollection>,
+      ) => {
+        if (fields.name !== undefined) {
+          pushedRenames.push({ id, name: fields.name });
+        }
+        return {
+          data: makeServerCollection({
+            id,
+            name: fields.name ?? "",
+            is_default: false,
+            is_system: false,
+            updated_at: "2026-06-01T12:00:01Z",
+          }),
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+    assert.equal(res.errors, 0);
+    // Old "Parent" was NEVER recreated, Child stayed under NewParent, and NewParent was pushed
+    const oldParents = Array.from(env.collections.values()).filter(
+      (c) => !c.deleted && c.name === "Parent",
+    );
+    assert.equal(oldParents.length, 0);
+    assert.equal(childCol.parentKey, parentCol.key);
+    assert.deepEqual(pushedRenames, [{ id: 10, name: "NewParent" }]);
+  });
+
+  it("mirrors explicit clear_fields in both directions while keeping newly-linked sparse items non-destructive", async () => {
+    const root = env.collections.get(rootColId)!;
+    // Item 1: previously had doi & abstract populated; user cleared both in Zotero
+    const clearedLocal = env.addItem({
+      key: "CLR00001",
+      dateModified: "2026-06-01 11:00:00",
+      fields: { title: "Cleared Fields Paper", DOI: "", abstractNote: "" },
+      collections: [root.id],
+    });
+    await root.addItem(clearedLocal.id);
+
+    // Item 2: server explicitly cleared doi that was previously populated
+    const clearedServer = env.addItem({
+      key: "CLR00002",
+      dateModified: "2026-06-01 09:00:00",
+      fields: { title: "Server Cleared DOI", DOI: "10.1000/wrong" },
+      collections: [root.id],
+    });
+    await root.addItem(clearedServer.id);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({ m1: "CLR00001", m2: "CLR00002" }),
+    );
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m1: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: ["abstract", "doi"],
+          inRoot: true,
+        },
+        m2: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [],
+          localModifiedMs: Date.parse("2026-06-01T09:00:00Z"),
+          populatedFields: ["doi"],
+          inRoot: true,
+        },
+      }),
+    );
+
+    let pushedClearFields: string[] | undefined;
+    const api = makeStubApi({
+      listItems: async () => ({
+        data: [
+          makeServerItem({
+            id: 2,
+            title: "Server Cleared DOI",
+            doi: null,
+            zotero_item_key: "CLR00002",
+            updated_at: "2026-06-01T11:30:00Z",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        if (id === 1) pushedClearFields = fields.clear_fields;
+        return {
+          data: makeServerItem({ id, doi: null, abstract: null }),
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    assert.deepEqual(pushedClearFields?.sort(), ["abstract", "doi"]);
+    assert.equal(clearedServer.getField("DOI"), "");
+  });
+
+  it("fullResync flushes pending local deletes first and requests include_deleted=true without wiping keymaps", async () => {
+    const root = env.collections.get(rootColId)!;
+    // m1 was trashed locally; m2 was deleted on server (delivered via deleted_items)
+    env.addItem({ key: "LOCDEL01", deleted: true });
+    const srvDel = env.addItem({
+      key: "SRVDEL02",
+      fields: { title: "Deleted On Server" },
+      collections: [root.id],
+    });
+    await root.addItem(srvDel.id);
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({ m1: "LOCDEL01", m2: "SRVDEL02" }),
+    );
+
+    const callOrder: string[] = [];
+    let sawIncludeDeleted = false;
+    let sawSince: string | undefined = "sentinel";
+    const api = makeStubApi({
+      deleteItem: async (id: number) => {
+        callOrder.push(`delete:${id}`);
+        return { ok: true, server_time: "2026-06-01T12:00:00Z" };
+      },
+      listItems: async (
+        since?: string,
+        _cursor?: string,
+        includeDeleted?: boolean,
+      ) => {
+        callOrder.push("listItems");
+        sawSince = since;
+        sawIncludeDeleted = Boolean(includeDeleted);
+        return {
+          data: [],
+          deleted_ids: [2],
+          deleted_items: [
+            {
+              id: 2,
+              zotero_item_key: "SRVDEL02",
+              deleted_at: "2026-06-01T11:00:00Z",
+            },
+          ],
+          server_time: "2026-06-01T12:00:05Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.fullResync(api);
+
+    assert.equal(res.errors, 0);
+    // Local delete flushed BEFORE full pull
+    assert.deepEqual(callOrder, ["delete:1", "listItems"]);
+    assert.equal(sawSince, undefined);
+    assert.equal(sawIncludeDeleted, true);
+    // Server tombstone trashed SRVDEL02 cleanly (never re-pushed!)
+    assert.equal(srvDel.deleted, true);
+    assert.equal(getKeyMap("itemKeyMap")["m1"], undefined);
+    assert.equal(getKeyMap("itemKeyMap")["m2"], undefined);
+  });
+
+  it("uses dirtyCollectionItemTimes on true concurrent moves and preserves locally-edited child notes via getEffectiveModifiedDate", async () => {
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "CA000001",
+      name: "ColA",
+      parentKey: root.key,
+    });
+    const colB = env.addCollection({
+      key: "CB000002",
+      name: "ColB",
+      parentKey: root.key,
+    });
+    const colC = env.addCollection({
+      key: "CC000003",
+      name: "ColC",
+      parentKey: root.key,
+    });
+
+    // Parent item dateModified is OLD (09:00), but child note was edited at 12:30
+    // (AFTER server updated_at 11:30!), AND local collection moved ColA -> ColB at 12:30
+    // (AFTER server collections_updated_at 11:30 moving ColA -> ColC!).
+    const childNote = env.addItem({
+      key: "NOTE0099",
+      itemType: "note",
+      noteText: "<p>My newer local note</p>",
+      dateModified: "2026-06-01 12:30:00",
+    });
+    const item = env.addItem({
+      key: "CONC0099",
+      dateModified: "2026-06-01 09:00:00",
+      fields: { title: "Concurrent Paper" },
+      collections: [root.id, colB.id],
+      notes: [childNote.id],
+    });
+    childNote.parentKey = item.key;
+    await root.addItem(item.id);
+    await colB.addItem(item.id);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("itemKeyMap", JSON.stringify({ m99: "CONC0099" }));
+    env.setPref("noteKeyMap", JSON.stringify({ m99: "NOTE0099" }));
+    env.setPref(
+      "collectionKeyMap",
+      JSON.stringify({ m20: "CA000001", m21: "CB000002", m22: "CC000003" }),
+    );
+    env.setPref("dirtyCollectionItemKeys", JSON.stringify(["CONC0099"]));
+    env.setPref(
+      "dirtyCollectionItemTimes",
+      JSON.stringify({ CONC0099: Date.parse("2026-06-01T12:30:00Z") }),
+    );
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m99: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [20],
+          localModifiedMs: Date.parse("2026-06-01T09:00:00Z"),
+          populatedFields: ["notes"],
+          inRoot: true,
+        },
+      }),
+    );
+
+    let pushedPayload: UpdateItemRequest | null = null;
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 20,
+            name: "ColA",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "CA000001",
+          }),
+          makeServerCollection({
+            id: 21,
+            name: "ColB",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "CB000002",
+          }),
+          makeServerCollection({
+            id: 22,
+            name: "ColC",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "CC000003",
+          }),
+        ],
+        server_time: "2026-06-01T12:40:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [
+          makeServerItem({
+            id: 99,
+            title: "Concurrent Paper",
+            notes: "Stale server note",
+            zotero_item_key: "CONC0099",
+            collection_ids: [22],
+            updated_at: "2026-06-01T11:30:00Z",
+            collections_updated_at: "2026-06-01T11:30:00Z",
+          }),
+        ],
+        server_time: "2026-06-01T12:40:00Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        pushedPayload = fields;
+        return {
+          data: makeServerItem({
+            id,
+            notes: fields.notes ?? null,
+            collection_ids: fields.collection_ids ?? [21],
+            updated_at: "2026-06-01T12:40:05Z",
+            collections_updated_at: "2026-06-01T12:40:05Z",
+          }),
+          server_time: "2026-06-01T12:40:05Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    // Newer local child note survived pull (not overwritten with "Stale server note")
+    assert.equal(childNote.getNote(), "<p>My newer local note</p>");
+    // Newer local collection ColB won over older concurrent server move to ColC (and never reverted to ColA)
+    assert.equal(item.getCollections().includes(colB.id), true);
+    assert.equal(item.getCollections().includes(colC.id), false);
+    assert.equal(item.getCollections().includes(colA.id), false);
+    // Both pushed atomically to server
+    assert.equal(
+      (pushedPayload as UpdateItemRequest | null)?.notes,
+      "My newer local note",
+    );
+    assert.deepEqual(
+      (pushedPayload as UpdateItemRequest | null)?.collection_ids,
+      [21],
+    );
+  });
+
+  it("preserves pending Zotero-Synced collection memberships during Phase 3/4 and converges once the collection arrives", async () => {
+    env.zoteroSyncUserID = 12345;
+    env.zoteroSyncUsername = "researcher";
+    const root = env.collections.get(rootColId)!;
+    const unfiledCol = env.addCollection({
+      key: "UNF00001",
+      name: "Unfiled",
+      parentKey: root.key,
+    });
+    const col10 = env.addCollection({
+      key: "COL00010",
+      name: "ExistingCol",
+      parentKey: root.key,
+    });
+    const item1 = env.addItem({
+      key: "ITEM0100",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Only In Pending Col" },
+      collections: [root.id],
+    });
+    const item2 = env.addItem({
+      key: "ITEM0101",
+      dateModified: "2026-06-01 11:30:00",
+      fields: { title: "Edited While Col Pending" },
+      collections: [root.id, col10.id],
+    });
+    const item3 = env.addItem({
+      key: "ITEM0102",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Moved From ColA To Pending ColX" },
+      collections: [root.id, col10.id],
+    });
+    await root.addItems([item1.id, item2.id, item3.id]);
+    await col10.addItems([item2.id, item3.id]);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({ m100: "ITEM0100", m101: "ITEM0101", m102: "ITEM0102" }),
+    );
+    env.setPref(
+      "collectionKeyMap",
+      JSON.stringify({ m1: "UNF00001", m10: "COL00010" }),
+    );
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m100: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+        },
+        m101: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [10],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+        },
+        m102: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [10],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+        },
+      }),
+    );
+
+    const serverCollections = [
+      makeServerCollection({
+        id: 1,
+        name: "Unfiled",
+        zotero_collection_key: "UNF00001",
+      }),
+      makeServerCollection({
+        id: 10,
+        name: "ExistingCol",
+        is_default: false,
+        is_system: false,
+        zotero_collection_key: "COL00010",
+      }),
+      makeServerCollection({
+        id: 50,
+        name: "PendingColX",
+        is_default: false,
+        is_system: false,
+        zotero_collection_key: "COL_X050",
+      }),
+    ];
+    const sync1Puts: Array<{ id: number; cols?: number[] }> = [];
+    const api1 = makeStubApi({
+      listCollections: async () => ({
+        data: serverCollections,
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [
+          makeServerItem({
+            id: 100,
+            title: "Only In Pending Col",
+            zotero_item_key: "ITEM0100",
+            collection_ids: [50],
+            updated_at: "2026-06-01T11:00:00Z",
+            collections_updated_at: "2026-06-01T11:00:00Z",
+          }),
+          makeServerItem({
+            id: 101,
+            title: "Old Title",
+            zotero_item_key: "ITEM0101",
+            collection_ids: [10, 50],
+            updated_at: "2026-06-01T11:00:00Z",
+            collections_updated_at: "2026-06-01T11:00:00Z",
+          }),
+          makeServerItem({
+            id: 102,
+            title: "Moved From ColA To Pending ColX",
+            zotero_item_key: "ITEM0102",
+            collection_ids: [50],
+            updated_at: "2026-06-01T11:00:00Z",
+            collections_updated_at: "2026-06-01T11:00:00Z",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        sync1Puts.push({ id, cols: fields.collection_ids });
+        return {
+          data: makeServerItem({
+            id,
+            title: fields.title ?? "",
+            zotero_item_key: fields.zotero_item_key,
+            collection_ids: fields.collection_ids ?? [],
+            updated_at: "2026-06-01T12:00:01Z",
+            collections_updated_at: "2026-06-01T11:00:00Z",
+          }),
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const r1 = await engine.sync(api1);
+    assert.equal(r1.errors, 0);
+    // m50 was deferred into pendingZoteroColKeys
+    assert.deepEqual(getPendingZoteroColKeys(), { m50: "COL_X050" });
+    // Item 100 did NOT push an empty collection_ids wiping m50, and did NOT fall back to Unfiled!
+    // Item 102 removed stale col10 immediately, stayed in root (NOT Unfiled), and did NOT push [10, 50]!
+    // Item 101 pushed its local metadata edit while preserving [10, 50]!
+    assert.deepEqual(sync1Puts, [{ id: 101, cols: [10, 50] }]);
+    assert.equal(item1.getCollections().includes(unfiledCol.id), false);
+    assert.equal(item3.getCollections().includes(col10.id), false);
+    assert.equal(item3.getCollections().includes(unfiledCol.id), false);
+    assert.equal(item3.getCollections().includes(root.id), true);
+    assert.deepEqual(getItemSyncSnapshot()["m100"]?.collectionIds, [50]);
+    assert.deepEqual(getItemSyncSnapshot()["m101"]?.collectionIds, [10, 50]);
+    assert.deepEqual(getItemSyncSnapshot()["m102"]?.collectionIds, [50]);
+
+    // Sync 2: Zotero Sync delivers COL_X050 (empty) to PC-B
+    const col50 = env.addCollection({
+      key: "COL_X050",
+      name: "PendingColX",
+      parentKey: root.key,
+    });
+    const sync2Puts: number[] = [];
+    const fetchedIds: number[] = [];
+    const api2 = makeStubApi({
+      listCollections: async () => ({
+        data: serverCollections,
+        server_time: "2026-06-01T12:05:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [],
+        server_time: "2026-06-01T12:05:00Z",
+        has_more: false,
+      }),
+      getItem: async (id: number) => {
+        fetchedIds.push(id);
+        const titleById: Record<number, string> = {
+          100: "Only In Pending Col",
+          101: "Edited While Col Pending",
+          102: "Moved From ColA To Pending ColX",
+        };
+        const keyById: Record<number, string> = {
+          100: "ITEM0100",
+          101: "ITEM0101",
+          102: "ITEM0102",
+        };
+        return {
+          data: makeServerItem({
+            id,
+            title: titleById[id],
+            zotero_item_key: keyById[id],
+            collection_ids: id === 101 ? [10, 50] : [50],
+            updated_at: "2026-06-01T12:00:01Z",
+            collections_updated_at: "2026-06-01T11:00:00Z",
+          }),
+          server_time: "2026-06-01T12:05:00Z",
+          has_more: false,
+        };
+      },
+      updateItem: async (id: number) => {
+        sync2Puts.push(id);
+        return {
+          data: makeServerItem({ id }),
+          server_time: "2026-06-01T12:05:01Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const r2 = await engine.sync(api2);
+    assert.equal(r2.errors, 0);
+    assert.deepEqual(getPendingZoteroColKeys(), {});
+    assert.deepEqual(
+      fetchedIds.sort((a, b) => a - b),
+      [100, 101, 102],
+    );
+    // All items converged into newly-arrived COL_X050 with zero redundant PUTs!
+    assert.equal(item1.getCollections().includes(col50.id), true);
+    assert.equal(item2.getCollections().includes(col50.id), true);
+    assert.equal(item2.getCollections().includes(col10.id), true);
+    assert.equal(item3.getCollections().includes(col50.id), true);
+    assert.equal(item3.getCollections().includes(col10.id), false);
+    assert.equal(item3.getCollections().includes(unfiledCol.id), false);
+    assert.deepEqual(sync2Puts, []);
+  });
+
+  it("isolates per-item serverUpdatedAt snapshots across multi-item pushes without cross-item contamination", async () => {
+    const root = env.collections.get(rootColId)!;
+    const itemA = env.addItem({
+      key: "ISO0000A",
+      dateModified: "2026-06-01 11:00:00",
+      fields: { title: "Item A" },
+      collections: [root.id],
+    });
+    const itemB = env.addItem({
+      key: "ISO0000B",
+      dateModified: "2026-06-01 11:00:00",
+      fields: { title: "Item B" },
+      collections: [root.id],
+    });
+    await root.addItems([itemA.id, itemB.id]);
+
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({ m1: "ISO0000A", m2: "ISO0000B" }),
+    );
+
+    const api = makeStubApi({
+      updateItem: async (id: number) => ({
+        data: makeServerItem({
+          id,
+          updated_at:
+            id === 1 ? "2026-06-01T12:00:10Z" : "2026-06-01T12:00:05Z",
+          collections_updated_at:
+            id === 1 ? "2026-06-01T12:00:10Z" : "2026-06-01T12:00:05Z",
+        }),
+        server_time: "2026-06-01T12:00:10Z",
+        has_more: false,
+      }),
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+    assert.equal(res.errors, 0);
+    // Each item keeps its OWN updated_at (m2 is NOT contaminated by m1's 12:00:10Z!)
+    const snap = getItemSyncSnapshot();
+    assert.equal(snap["m1"]?.serverUpdatedAt, "2026-06-01T12:00:10Z");
+    assert.equal(snap["m2"]?.serverUpdatedAt, "2026-06-01T12:00:05Z");
+    // Cycle-wide lastSyncTime still advances to the max across all pushed items
+    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:10Z");
+  });
+
+  it("erases parent+child deleted_collections tombstones deepest-first rescuing child items and cleans up 410 on arrived pending items", async () => {
+    const root = env.collections.get(rootColId)!;
+    const parentCol = env.addCollection({
+      key: "DELPAR10",
+      name: "OldParent",
+      parentKey: root.key,
+    });
+    const childCol = env.addCollection({
+      key: "DELCHD11",
+      name: "OldChild",
+      parentKey: parentCol.key,
+    });
+    const rescuedItem = env.addItem({
+      key: "RESCUE01",
+      fields: { title: "Rescued Child Item" },
+      collections: [childCol.id],
+    });
+    await childCol.addItem(rescuedItem.id);
+
+    // Arrived pending Zotero-Synced item that was deleted (410) on server in the meantime
+    const arrivedGone = env.addItem({
+      key: "GONE0250",
+      fields: { title: "Deleted Before Arrival" },
+    });
+    env.setPref(
+      "collectionKeyMap",
+      JSON.stringify({ m10: "DELPAR10", m11: "DELCHD11" }),
+    );
+    env.setPref("pendingZoteroKeys", JSON.stringify({ m250: "GONE0250" }));
+
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [makeServerCollection({ id: 1, name: "Unfiled" })],
+        // Parent m10 listed BEFORE child m11 (matching server entity_id ASC order)
+        deleted_collections: [
+          {
+            id: 10,
+            zotero_collection_key: "DELPAR10",
+            deleted_at: "2026-06-01T11:00:00Z",
+          },
+          {
+            id: 11,
+            zotero_collection_key: "DELCHD11",
+            deleted_at: "2026-06-01T11:00:00Z",
+          },
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      getItem: async (id: number) => {
+        if (id === 250) {
+          const err = new Error("HTTP 410") as Error & { status: number };
+          err.status = 410;
+          throw err;
+        }
+        return {
+          data: makeServerItem({ id }),
+          server_time: "2026-06-01T12:00:00Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+    assert.equal(res.errors, 0);
+    // Child item rescued into rootCol before parent/child collections erased!
+    assert.equal(root.hasItem(rescuedItem.id), true);
+    assert.equal(parentCol.deleted, true);
+    assert.equal(childCol.deleted, true);
+    // Arrived 410 pending item was trashed & its keymap cleaned up (no dangling mapping!)
+    assert.equal(arrivedGone.deleted, true);
+    assert.equal(getKeyMap("itemKeyMap")["m250"], undefined);
+    assert.deepEqual(getPendingZoteroKeys(), {});
   });
 });

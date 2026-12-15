@@ -41,19 +41,19 @@ The connector syncs with `https://miscite.review`; the server URL is fixed in th
 
 From **Zotero → Settings → miscite Connector**:
 
-- **Sync Now** — runs an incremental sync (only changes since last sync)
-- **Full Re-sync** — clears all sync state and pulls everything fresh (disabled while a sync is running)
+- **Sync Now** — runs an incremental two-way mirror sync (only changes since last sync)
+- **Full Re-sync** — safely reconciles local pending deletes and edits, then pulls the full miscite library with server tombstones and self-heals any duplicate folders (without wiping local keymaps or discarding local changes; disabled while a sync is running)
 
 All synced items are organized under the **"miscite.review"** collection in your personal Zotero library. When pulling from miscite, the connector checks your personal library for an existing matching item (by DOI, OpenAlex ID, or title + year) and links it into `"miscite.review"` to prevent duplicates; unmatched items and collections outside `"miscite.review"` are left untouched.
 
 ### How sync works
 
-1. **Pull collections** — miscite folder paths become nested subcollections under `"miscite.review"`. Protected system collections (`Unfiled`, `Readlist`, `Own publications`) always retain their canonical server names; `Readlist` is user-curatable while `Own publications` and `Unfiled` memberships are server-authoritative (read-only from Zotero). Subcollections created locally inside system folders (e.g. `Readlist / Sub`) are skipped with a warning while their items still sync into the parent collection.
-2. **Pull items** — new items from miscite are created in Zotero; existing items across your personal library are linked by DOI, OpenAlex ID, or title + year without duplication.
-3. **Push local changes** — unmapped items placed in `"miscite.review"`, collection membership moves, edited metadata/notes, nested custom collection paths, and eligible attachments (≤ 50 MiB, supported extensions) are pushed back to miscite.
-4. **Process deletes** — local item, file, and user-created collection deletes are propagated to the server (unless restored from Zotero Trash before sync); system collections are preserved.
+1. **Reconcile & push local deletes first** — local item, file, and user-created collection deletes (including Trash, permanent deletes, duplicate merges, Zotero-Synced deletes from another computer, and explicit removals from the `"miscite.review"` subtree) propagate to miscite before pull so deleted items are never resurrected. Restoring an item from Zotero Trash cancels its delete cleanly.
+2. **Pull & deduplicate collections** — miscite folder paths sync by durable Zotero collection key (`zotero_collection_key`) and become nested subcollections under `"miscite.review"`. Any duplicate sibling folders or case variants (e.g. `Readlist` vs `readlist`) created across multiple Zotero-Synced computers are automatically merged without losing items. Protected system collections (`Unfiled`, `Readlist`, `Own publications`) always retain their canonical server names; `Readlist` is user-curatable while `Own publications` and `Unfiled` memberships are server-authoritative.
+3. **Pull items (3-way mirror)** — new items from miscite are linked by durable `zotero_item_key`, DOI, OpenAlex ID, or title + year without duplication across multiple Zotero-Synced computers. 3-way per-item snapshots ensure server background enrichments (abstracts, authors, auto-PDFs) never revert local Zotero collection moves or edits.
+4. **Push local changes atomically** — unmapped items placed in `"miscite.review"`, collection membership moves, edited metadata, explicit field/note clears, nested custom collection paths, and eligible attachments (≤ 50 MiB, supported extensions) are pushed atomically to miscite while honoring server tombstones (`410 Gone`) and key-binding races (`409 Conflict`).
 
-When the same item changes on both sides, the newer UTC timestamp wins. Bibliographic metadata uses **non-destructive merge** (an empty field on one side never blanks a populated field on the other), while **`notes` supports explicit clearing** in both directions via the tracked synced child note. Server-sourced OpenAlex ID and citation metrics are refreshed in the Extra field.
+When the same item changes on both sides, 3-way snapshot diffing preserves independent changes (e.g. a server abstract backfill alongside a local folder move) and uses the newer UTC timestamp only on true concurrent edits to the same facet. Explicit clearing of previously populated fields (`doi`, `source_display_name`, `publication_year`, `abstract`, `authors`, `notes`) mirrors cleanly in both directions without letting sparse newly-linked items overwrite OpenAlex-enriched metadata. Server-sourced OpenAlex ID and citation metrics are refreshed in the Extra field.
 
 ### Item type mapping
 

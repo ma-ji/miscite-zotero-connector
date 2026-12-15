@@ -1,13 +1,17 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
+  clearCollectionIdKeyCache,
   getDeleteQueue,
   getDirtyCollectionItemKeys,
+  getDirtyCollectionItemTimes,
+  getRestoredItemKeys,
   getRetryPullIds,
   setRetryPullIds,
   getRetryPushKeys,
   setRetryPushKeys,
   handleDeleteNotification,
+  registerCollectionIdKey,
   setSuppressDeleteNotifier,
 } from "../src/modules/sync-state";
 import { MockZoteroEnv } from "./helpers/zotero-mock";
@@ -91,15 +95,27 @@ describe("sync-state delete notification hoisting and retry queues", () => {
     assert.equal(getDeleteQueue().length, 4);
   });
 
-  it("ignores delete notifications while suppress flag is active", () => {
+  it("ignores delete notifications while suppress flag is active (including nested scopes)", () => {
     env.setPref("itemKeyMap", JSON.stringify({ m10: "K10" }));
     setSuppressDeleteNotifier(true);
     try {
+      setSuppressDeleteNotifier(true);
+      try {
+        handleDeleteNotification("delete", "item", [1], {
+          "1": { key: "K10" },
+        });
+      } finally {
+        setSuppressDeleteNotifier(false);
+      }
+      // Outer scope MUST remain suppressed after inner scope releases!
       handleDeleteNotification("delete", "item", [1], { "1": { key: "K10" } });
       assert.equal(getDeleteQueue().length, 0);
     } finally {
       setSuppressDeleteNotifier(false);
     }
+    // After outer scope releases, notifications are processed again
+    handleDeleteNotification("delete", "item", [1], { "1": { key: "K10" } });
+    assert.equal(getDeleteQueue().length, 1);
   });
 
   it("deduplicates and sanitizes retryPullIds and retryPushKeys", () => {
@@ -167,5 +183,50 @@ describe("sync-state delete notification hoisting and retry queues", () => {
       "DRAGGED_2",
       "SYNCED_1",
     ]);
+    const dirtyTimes = getDirtyCollectionItemTimes();
+    assert.ok(dirtyTimes["DRAGGED_2"] > 0);
+    assert.ok(dirtyTimes["SYNCED_1"] > 0);
+  });
+
+  it("extracts Zotero serialized old.primary.key on permanent delete, resolves key-mapped collection deletes, and tracks Trash restores", () => {
+    clearCollectionIdKeyCache();
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({ m50: "SER_ITEM", m51: "REST_1" }),
+    );
+    env.setPref(
+      "fileKeyMap",
+      JSON.stringify({ m80: { key: "SER_ATT", sha256: "deadbeef" } }),
+    );
+    env.setPref("collectionKeyMap", JSON.stringify({ m30: "COL_KEY30" }));
+    registerCollectionIdKey(777, "COL_KEY30");
+
+    // 1. Permanent delete with Zotero DataObject.serialize() shape { old: { primary: { key } } }
+    handleDeleteNotification("delete", "item", [10, 11], {
+      "10": { old: { primary: { key: "SER_ITEM" } } },
+      "11": { old: { primary: { key: "SER_ATT", itemType: "attachment" } } },
+    });
+    // 2. Collection delete resolved via cached collectionID -> key when extraData is empty
+    handleDeleteNotification("delete", "collection", [777], {});
+
+    assert.deepEqual(
+      getDeleteQueue()
+        .map((e) => `${e.type}:${e.id}`)
+        .sort(),
+      ["collection:m30", "file:m80", "item:m50"],
+    );
+
+    // 3. Explicit restore from Trash clears deleteQueue entry & records restoredItemKeys
+    const restored = env.addItem({ key: "REST_1", deleted: false });
+    env.setPref(
+      "deleteQueue",
+      JSON.stringify([{ type: "item", id: "m51", ts: 1 }]),
+    );
+    handleDeleteNotification("modify", "item", [restored.id], {
+      [String(restored.id)]: { old: { primary: { deleted: true } } },
+    });
+
+    assert.equal(getDeleteQueue().length, 0);
+    assert.deepEqual(getRestoredItemKeys(), ["REST_1"]);
   });
 });

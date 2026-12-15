@@ -63,6 +63,7 @@ export class MockZoteroItem {
   parentKey: string | false;
   saveTxError?: Error;
   saveTxCalls: Array<{ skipDateModifiedUpdate?: boolean } | undefined> = [];
+  eraseTxCalls: Array<{ skipDeleteLog?: boolean } | undefined> = [];
   protected env: MockZoteroEnv;
 
   constructor(env: MockZoteroEnv, init: MockItemInit = {}) {
@@ -170,6 +171,18 @@ export class MockZoteroItem {
     }
     return this.id;
   }
+
+  async eraseTx(opts?: { skipDeleteLog?: boolean }): Promise<boolean> {
+    this.eraseTxCalls.push(opts);
+    this.deleted = true;
+    for (const colId of this.collections) {
+      const col = this.env.collections.get(colId);
+      col?.itemIds.delete(this.id);
+    }
+    this.collections = [];
+    this.env.items.delete(this.id);
+    return true;
+  }
 }
 
 export interface MockCollectionInit {
@@ -196,6 +209,7 @@ export class MockZoteroCollection {
   itemIds: Set<number>;
   saveTxError?: Error;
   eraseTxError?: Error;
+  eraseTxCalls: Array<{ skipDeleteLog?: boolean } | undefined> = [];
   private env: MockZoteroEnv;
 
   constructor(env: MockZoteroEnv, init: MockCollectionInit) {
@@ -272,7 +286,8 @@ export class MockZoteroCollection {
     return this.id;
   }
 
-  async eraseTx(): Promise<void> {
+  async eraseTx(opts?: { skipDeleteLog?: boolean }): Promise<void> {
+    this.eraseTxCalls.push(opts);
     if (this.eraseTxError) throw this.eraseTxError;
     // Mirror real Zotero cascade: erasing a parent also deletes its descendants
     const descendants = this.getDescendents(false, "collection");
@@ -304,6 +319,9 @@ export class MockZoteroEnv {
   fileSizes = new Map<string, number>();
   fileReadCounts = new Map<string, number>();
   bumpDateModifiedOnSave = false;
+  zoteroSyncUserID = 0;
+  zoteroSyncUsername = "";
+  zoteroSyncInProgress = false;
   logs: unknown[][] = [];
   httpHandler: MockHttpHandler | null = null;
   httpCalls: Array<{
@@ -333,12 +351,18 @@ export class MockZoteroEnv {
     this.setPref("itemKeyMap", "{}");
     this.setPref("collectionKeyMap", "{}");
     this.setPref("collectionMetaMap", "{}");
+    this.setPref("itemSyncSnapshot", "{}");
+    this.setPref("collectionSyncSnapshot", "{}");
+    this.setPref("pendingZoteroKeys", "{}");
+    this.setPref("pendingZoteroColKeys", "{}");
+    this.setPref("restoredItemKeys", "[]");
     this.setPref("fileKeyMap", "{}");
     this.setPref("noteKeyMap", "{}");
     this.setPref("deleteQueue", "[]");
     this.setPref("retryPullIds", "[]");
     this.setPref("retryPushKeys", "[]");
     this.setPref("dirtyCollectionItemKeys", "[]");
+    this.setPref("dirtyCollectionItemTimes", "{}");
     this.setPref("skippedFileHashes", "{}");
     this.setPref("lastSyncStatus", "");
     this.setPref("showSyncNotifications", false);
@@ -478,6 +502,21 @@ function installMockGlobals(env: MockZoteroEnv): void {
 
   const ZoteroMock = {
     Libraries: { userLibraryID: 1 },
+    Users: {
+      getCurrentUserID(): number {
+        return env.zoteroSyncUserID;
+      },
+      getCurrentUsername(): string {
+        return env.zoteroSyncUsername;
+      },
+    },
+    Sync: {
+      Runner: {
+        get syncInProgress(): boolean {
+          return env.zoteroSyncInProgress;
+        },
+      },
+    },
     Prefs: {
       get(key: string): unknown {
         env.prefGetCounts.set(key, (env.prefGetCounts.get(key) ?? 0) + 1);
@@ -506,8 +545,14 @@ function installMockGlobals(env: MockZoteroEnv): void {
         libraryID: number,
         key: string,
       ): MockZoteroItem | undefined {
+        const target = key.trim().toUpperCase();
         for (const item of env.items.values()) {
-          if (item.libraryID === libraryID && item.key === key) return item;
+          if (
+            item.libraryID === libraryID &&
+            item.key.trim().toUpperCase() === target
+          ) {
+            return item;
+          }
         }
         return undefined;
       },
@@ -532,8 +577,14 @@ function installMockGlobals(env: MockZoteroEnv): void {
         libraryID: number,
         key: string,
       ): MockZoteroCollection | undefined {
+        const target = key.trim().toUpperCase();
         for (const col of env.collections.values()) {
-          if (col.libraryID === libraryID && col.key === key) return col;
+          if (
+            col.libraryID === libraryID &&
+            col.key.trim().toUpperCase() === target
+          ) {
+            return col;
+          }
         }
         return undefined;
       },

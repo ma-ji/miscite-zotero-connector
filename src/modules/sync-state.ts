@@ -28,6 +28,35 @@ export interface CollectionMetaMap {
   [key: string]: CollectionMeta;
 }
 
+export interface ItemSyncSnapshotEntry {
+  /** Server `updated_at` as of the last clean sync for this item. */
+  serverUpdatedAt: string;
+  /** Server `collections_updated_at` as of the last clean sync for this item. */
+  serverCollectionsUpdatedAt: string;
+  /** Sorted editable (non-locked, non-default) miscite collection IDs. */
+  collectionIds: number[];
+  /** Whole-second floored epoch ms of Zotero effective modified date. */
+  localModifiedMs: number;
+  /** Sorted clearable field names that were non-empty at last sync. */
+  populatedFields: string[];
+  /** Whether the item was in the root "miscite.review" collection at last sync. */
+  inRoot: boolean;
+  /** Whether the item belonged to server-managed "Own publications" at last sync. */
+  isOwnPublication?: boolean;
+}
+
+export type ItemSyncSnapshotMap = Record<string, ItemSyncSnapshotEntry>;
+
+export interface CollectionSyncSnapshotEntry {
+  path: string;
+  serverUpdatedAt: string;
+}
+
+export type CollectionSyncSnapshotMap = Record<
+  string,
+  CollectionSyncSnapshotEntry
+>;
+
 export interface LastSyncStatus {
   at: string;
   ok: boolean;
@@ -39,6 +68,36 @@ export interface LastSyncStatus {
 }
 
 type KeyMapPref = "itemKeyMap" | "collectionKeyMap" | "fileKeyMap";
+
+/**
+ * Normalize a Zotero item/collection key to canonical trimmed uppercase form.
+ */
+export function normalizeZoteroKey(raw: string | null | undefined): string {
+  if (!raw || typeof raw !== "string") return "";
+  return raw.trim().toUpperCase();
+}
+
+/**
+ * In-memory cache mapping local Zotero numeric collectionID -> stable
+ * collection.key so `collection` delete notifications still resolve even when
+ * Zotero omits `key` from `extraData` after `collectionKeyMap` migrates to keys.
+ */
+const _collectionIdToKeyCache = new Map<number, string>();
+
+export function registerCollectionIdKey(id: number, key: string): void {
+  const norm = normalizeZoteroKey(key);
+  if (id > 0 && norm) {
+    _collectionIdToKeyCache.set(id, norm);
+  }
+}
+
+export function getCachedCollectionKeyById(id: number): string | undefined {
+  return _collectionIdToKeyCache.get(id);
+}
+
+export function clearCollectionIdKeyCache(): void {
+  _collectionIdToKeyCache.clear();
+}
 
 export function getKeyMap(key: KeyMapPref): KeyMap {
   const raw = getPref(key);
@@ -129,6 +188,170 @@ export function getCollectionMetaMap(): CollectionMetaMap {
 
 export function setCollectionMetaMap(map: CollectionMetaMap): void {
   setPref("collectionMetaMap", JSON.stringify(map));
+}
+
+export function getItemSyncSnapshot(): ItemSyncSnapshotMap {
+  const raw = getPref("itemSyncSnapshot");
+  try {
+    const parsed = JSON.parse(raw || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: ItemSyncSnapshotMap = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const entry = v as Partial<ItemSyncSnapshotEntry>;
+      out[k] = {
+        serverUpdatedAt:
+          typeof entry.serverUpdatedAt === "string"
+            ? entry.serverUpdatedAt
+            : "",
+        serverCollectionsUpdatedAt:
+          typeof entry.serverCollectionsUpdatedAt === "string"
+            ? entry.serverCollectionsUpdatedAt
+            : "",
+        collectionIds: Array.isArray(entry.collectionIds)
+          ? entry.collectionIds.filter(
+              (id): id is number =>
+                typeof id === "number" && Number.isInteger(id) && id > 0,
+            )
+          : [],
+        localModifiedMs:
+          typeof entry.localModifiedMs === "number" &&
+          Number.isFinite(entry.localModifiedMs)
+            ? entry.localModifiedMs
+            : 0,
+        populatedFields: Array.isArray(entry.populatedFields)
+          ? entry.populatedFields.filter(
+              (f): f is string => typeof f === "string" && f.length > 0,
+            )
+          : [],
+        inRoot: Boolean(entry.inRoot),
+        isOwnPublication: Boolean(entry.isOwnPublication),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function setItemSyncSnapshot(map: ItemSyncSnapshotMap): void {
+  setPref("itemSyncSnapshot", JSON.stringify(map));
+}
+
+export function getCollectionSyncSnapshot(): CollectionSyncSnapshotMap {
+  const raw = getPref("collectionSyncSnapshot");
+  try {
+    const parsed = JSON.parse(raw || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: CollectionSyncSnapshotMap = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const entry = v as Partial<CollectionSyncSnapshotEntry>;
+      if (typeof entry.path === "string") {
+        out[k] = {
+          path: entry.path,
+          serverUpdatedAt:
+            typeof entry.serverUpdatedAt === "string"
+              ? entry.serverUpdatedAt
+              : "",
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function setCollectionSyncSnapshot(
+  map: CollectionSyncSnapshotMap,
+): void {
+  setPref("collectionSyncSnapshot", JSON.stringify(map));
+}
+
+function getStringRecordPref(
+  prefName: "pendingZoteroKeys" | "pendingZoteroColKeys",
+): Record<string, string> {
+  const raw = getPref(prefName);
+  try {
+    const parsed = JSON.parse(raw || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string") {
+        const norm = normalizeZoteroKey(v);
+        if (norm) out[k] = norm;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function getPendingZoteroKeys(): Record<string, string> {
+  return getStringRecordPref("pendingZoteroKeys");
+}
+
+export function setPendingZoteroKeys(map: Record<string, string>): void {
+  setPref("pendingZoteroKeys", JSON.stringify(map));
+}
+
+export function getPendingZoteroColKeys(): Record<string, string> {
+  return getStringRecordPref("pendingZoteroColKeys");
+}
+
+export function setPendingZoteroColKeys(map: Record<string, string>): void {
+  setPref("pendingZoteroColKeys", JSON.stringify(map));
+}
+
+export function getRestoredItemKeys(): string[] {
+  const raw = getPref("restoredItemKeys");
+  try {
+    const parsed = JSON.parse(raw || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((k) => (typeof k === "string" ? normalizeZoteroKey(k) : ""))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export function setRestoredItemKeys(keys: string[]): void {
+  const unique = Array.from(
+    new Set(keys.map((k) => normalizeZoteroKey(k)).filter(Boolean)),
+  );
+  setPref("restoredItemKeys", JSON.stringify(unique));
+}
+
+export function getDirtyCollectionItemTimes(): Record<string, number> {
+  const raw = getPref("dirtyCollectionItemTimes");
+  try {
+    const parsed = JSON.parse(raw || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function setDirtyCollectionItemTimes(map: Record<string, number>): void {
+  setPref("dirtyCollectionItemTimes", JSON.stringify(map));
 }
 
 export function getSkippedFileHashes(): Record<string, string> {
@@ -259,16 +482,23 @@ export function setDirtyCollectionItemKeys(keys: string[]): void {
 }
 
 /**
- * Flag to suppress Notifier delete/membership-queue entries during
- * sync-initiated mutations (tombstone processing, pull collection sync,
- * tracked note updates/deletes).
+ * Re-entrant suppression counter to ignore Notifier delete/membership-queue
+ * entries during nested sync-initiated mutations (tombstone processing, pull
+ * collection sync, tracked note updates/deletes, duplicate-collection merges).
  */
-let _suppressDeleteNotifier = false;
+let _suppressDeleteNotifierDepth = 0;
 export function setSuppressDeleteNotifier(v: boolean): void {
-  _suppressDeleteNotifier = v;
+  if (v) {
+    _suppressDeleteNotifierDepth++;
+  } else {
+    _suppressDeleteNotifierDepth = Math.max(
+      0,
+      _suppressDeleteNotifierDepth - 1,
+    );
+  }
 }
 export function isSuppressDeleteNotifier(): boolean {
-  return _suppressDeleteNotifier;
+  return _suppressDeleteNotifierDepth > 0;
 }
 
 function buildReverseMap(prefName: KeyMapPref): Record<string, string> {
@@ -277,16 +507,64 @@ function buildReverseMap(prefName: KeyMapPref): Record<string, string> {
     const reverseByValue: Record<string, string> = {};
     for (const [mk, entry] of Object.entries(fileMap)) {
       const k = getFileEntryKey(entry);
-      if (k) reverseByValue[k] = mk;
+      if (k) {
+        reverseByValue[k] = mk;
+        reverseByValue[normalizeZoteroKey(k)] = mk;
+      }
     }
     return reverseByValue;
   }
   const keyMap = getKeyMap(prefName);
   const reverseByValue: Record<string, string> = {};
   for (const [mk, v] of Object.entries(keyMap)) {
-    reverseByValue[String(v)] = mk;
+    const str = String(v);
+    reverseByValue[str] = mk;
+    if (typeof v === "string") {
+      reverseByValue[normalizeZoteroKey(v)] = mk;
+    }
   }
   return reverseByValue;
+}
+
+function extractKeyFromExtraData(extra: unknown): string | undefined {
+  if (!extra || typeof extra !== "object") return undefined;
+  const obj = extra as {
+    key?: unknown;
+    old?: {
+      key?: unknown;
+      primary?: { key?: unknown };
+    };
+  };
+  const raw = obj.key ?? obj.old?.key ?? obj.old?.primary?.key;
+  if (typeof raw === "string" && raw.trim()) {
+    return raw.trim();
+  }
+  return undefined;
+}
+
+function isOldDeletedInExtraData(extra: unknown): boolean {
+  if (!extra || typeof extra !== "object") return false;
+  const obj = extra as {
+    old?: {
+      deleted?: unknown;
+      primary?: { deleted?: unknown };
+    };
+  };
+  return Boolean(obj.old?.deleted || obj.old?.primary?.deleted);
+}
+
+function isOldAttachmentInExtraData(extra: unknown): boolean {
+  if (!extra || typeof extra !== "object") return false;
+  const obj = extra as {
+    old?: {
+      itemType?: unknown;
+      primary?: { itemType?: unknown };
+    };
+  };
+  return (
+    obj.old?.itemType === "attachment" ||
+    obj.old?.primary?.itemType === "attachment"
+  );
 }
 
 function isCollectionUnderRoot(
@@ -315,8 +593,9 @@ function isCollectionUnderRoot(
 }
 
 /**
- * Process Zotero Notifier delete/trash/collection-item events and append
- * deduplicated entries to the persistent deleteQueue / dirtyCollectionItemKeys.
+ * Process Zotero Notifier delete/trash/modify/collection-item events and append
+ * deduplicated entries to persistent queues (`deleteQueue`,
+ * `dirtyCollectionItemKeys`, `dirtyCollectionItemTimes`, `restoredItemKeys`).
  * Reverse keymaps are constructed lazily at most once per notify() invocation
  * so bulk notifications stay O(N + M) instead of O(N * M).
  */
@@ -332,12 +611,15 @@ export function handleDeleteNotification(
 
   // Track collection membership changes (`collection-item` add/remove).
   // In Zotero Desktop, adding/removing an item from a collection does NOT
-  // bump `item.dateModified`, so we record the affected item keys so the
-  // next push cycle syncs their memberships (and uploads dragged-in items).
+  // bump `item.dateModified`, so we record the affected item keys & timestamps
+  // so the next push cycle syncs their memberships (and uploads dragged-in items).
   if (type === "collection-item" && (event === "add" || event === "remove")) {
     const dirty = getDirtyCollectionItemKeys();
     const dirtySet = new Set(dirty);
+    const dirtyTimes = getDirtyCollectionItemTimes();
+    const now = Date.now();
     let dirtyChanged = false;
+    let timesChanged = false;
     let itemReverseMap: Record<string, string> | null = null;
     const getItemReverseMap = (): Record<string, string> =>
       (itemReverseMap ??= buildReverseMap("itemKeyMap"));
@@ -378,7 +660,10 @@ export function handleDeleteNotification(
 
       // Only enqueue if the item is already synced with miscite OR the
       // collection belongs to the miscite.review subtree.
-      let relevant = Boolean(getItemReverseMap()[zItem.key]);
+      const rev = getItemReverseMap();
+      let relevant = Boolean(
+        rev[zItem.key] || rev[normalizeZoteroKey(zItem.key)],
+      );
       if (!relevant && colId !== null) {
         let underRoot = colScopeCache.get(colId);
         if (underRoot === undefined) {
@@ -392,15 +677,88 @@ export function handleDeleteNotification(
         }
         relevant = underRoot;
       }
-      if (relevant && !dirtySet.has(zItem.key)) {
-        dirty.push(zItem.key);
-        dirtySet.add(zItem.key);
-        dirtyChanged = true;
+      if (relevant) {
+        if (!dirtySet.has(zItem.key)) {
+          dirty.push(zItem.key);
+          dirtySet.add(zItem.key);
+          dirtyChanged = true;
+        }
+        dirtyTimes[zItem.key] = now;
+        timesChanged = true;
       }
     }
 
     if (dirtyChanged) {
       setDirtyCollectionItemKeys(dirty);
+    }
+    if (timesChanged) {
+      setDirtyCollectionItemTimes(dirtyTimes);
+    }
+    return;
+  }
+
+  // Track explicit local restores from Trash so only genuinely restored items
+  // pass `allow_resurrect: true` to POST /items (never stale copies on a
+  // lagging second computer).
+  if (event === "modify" && type === "item") {
+    let deleteQueue: DeleteQueueEntry[] | null = null;
+    let queuedItemIds: Set<string> | null = null;
+    let itemReverseMap: Record<string, string> | null = null;
+    let restoredKeys: string[] | null = null;
+    let restoredSet: Set<string> | null = null;
+    let queueChanged = false;
+    let restoredChanged = false;
+
+    for (const id of ids) {
+      const extra = extraData?.[String(id)];
+      const oldWasDeleted = isOldDeletedInExtraData(extra);
+      if (!oldWasDeleted) {
+        deleteQueue ??= getDeleteQueue();
+        if (deleteQueue.length === 0) continue;
+      }
+      let zItem: Zotero.Item | undefined;
+      try {
+        zItem = Zotero.Items.get(id as number);
+      } catch {
+        continue;
+      }
+      if (!zItem || zItem.deleted || !zItem.key) continue;
+
+      deleteQueue ??= getDeleteQueue();
+      queuedItemIds ??= new Set(
+        deleteQueue.filter((e) => e.type === "item").map((e) => e.id),
+      );
+      itemReverseMap ??= buildReverseMap("itemKeyMap");
+      const mapKey =
+        itemReverseMap[zItem.key] ||
+        itemReverseMap[normalizeZoteroKey(zItem.key)];
+      const wasQueuedDelete = Boolean(mapKey && queuedItemIds.has(mapKey));
+
+      if (wasQueuedDelete && mapKey) {
+        deleteQueue = deleteQueue.filter(
+          (e) => !(e.type === "item" && e.id === mapKey),
+        );
+        queuedItemIds.delete(mapKey);
+        queueChanged = true;
+      }
+
+      if (oldWasDeleted || wasQueuedDelete) {
+        restoredKeys ??= getRestoredItemKeys();
+        restoredSet ??= new Set(restoredKeys);
+        const normKey = normalizeZoteroKey(zItem.key);
+        if (normKey && !restoredSet.has(normKey)) {
+          restoredKeys.push(normKey);
+          restoredSet.add(normKey);
+          restoredChanged = true;
+        }
+      }
+    }
+
+    if (queueChanged && deleteQueue) {
+      setPref("deleteQueue", JSON.stringify(deleteQueue));
+    }
+    if (restoredChanged && restoredKeys) {
+      setRestoredItemKeys(restoredKeys);
     }
     return;
   }
@@ -412,9 +770,10 @@ export function handleDeleteNotification(
     return;
   }
 
-  // For delete: extraData contains {[id]: {key}} or {[id]: {old: {key}}}.
+  // For delete: extraData contains {[id]: {key}}, {[id]: {old: {key}}}, or
+  // Zotero's serialized {[id]: {old: {primary: {key}}}}.
   // For trash: item still exists in DB, look up key directly.
-  // For collections: Zotero passes numeric IDs which match our map values.
+  // For collections: match either collection.key (v0.3.0+) or legacy numeric ID.
   const deleteQueue = getDeleteQueue();
   const queued = new Set(
     deleteQueue.map((entry) => `${entry.type}:${entry.id}`),
@@ -450,11 +809,9 @@ export function handleDeleteNotification(
       let zoteroKey: string | undefined;
       let isAttachment = false;
       if (event === "delete") {
-        // Notifier gives numeric ID; extraData may hold { key } or { old: { key } }
-        const extra = extraData?.[String(id)] as
-          | { key?: string; old?: { key?: string } }
-          | undefined;
-        zoteroKey = extra?.key ?? extra?.old?.key;
+        const extra = extraData?.[String(id)];
+        zoteroKey = extractKeyFromExtraData(extra);
+        isAttachment = isOldAttachmentInExtraData(extra);
       } else {
         // Trash: item still exists, look up directly
         try {
@@ -466,8 +823,11 @@ export function handleDeleteNotification(
         }
       }
       if (zoteroKey) {
-        const fileMatch = getFileReverseMap()[zoteroKey];
-        const itemMatch = getItemReverseMap()[zoteroKey];
+        const normKey = normalizeZoteroKey(zoteroKey);
+        const fRev = getFileReverseMap();
+        const iRev = getItemReverseMap();
+        const fileMatch = fRev[zoteroKey] || fRev[normKey];
+        const itemMatch = iRev[zoteroKey] || iRev[normKey];
         if (fileMatch && (isAttachment || !itemMatch)) {
           enqueue("file", fileMatch);
         } else if (itemMatch) {
@@ -477,8 +837,18 @@ export function handleDeleteNotification(
         }
       }
     } else {
-      // Collection: numeric ID matches our map values directly
-      const matchKey = getCollectionReverseMap()[String(id)];
+      // Collection: match by stable collection.key (from extraData or cache)
+      // OR legacy numeric collectionID.
+      const extra = extraData?.[String(id)];
+      const numId = typeof id === "number" ? id : parseInt(String(id), 10);
+      const colKey =
+        extractKeyFromExtraData(extra) ||
+        (!isNaN(numId) ? getCachedCollectionKeyById(numId) : undefined);
+      const cRev = getCollectionReverseMap();
+      const matchKey =
+        (colKey
+          ? cRev[colKey] || cRev[normalizeZoteroKey(colKey)]
+          : undefined) || cRev[String(id)];
       if (matchKey) enqueue("collection", matchKey);
     }
   }

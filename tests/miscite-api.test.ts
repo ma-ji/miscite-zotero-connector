@@ -4,6 +4,7 @@ import {
   MisciteApiClient,
   JSON_REQUEST_TIMEOUT_MS,
   FILE_REQUEST_TIMEOUT_MS,
+  extractHttpErrorBody,
   parseRetryAfterMs,
 } from "../src/modules/miscite-api";
 import { MockZoteroEnv } from "./helpers/zotero-mock";
@@ -274,5 +275,33 @@ describe("MisciteApiClient timeouts and retries", () => {
     assert.ok(
       text.includes("Content-Type: application/pdfX-Injected: evil\r\n\r\n"),
     );
+  });
+
+  it("extracts structured JSON error bodies and sends include_deleted & zotero_collection_key params", async () => {
+    assert.deepEqual(
+      extractHttpErrorBody({
+        xmlhttp: { responseText: '{"existing_zotero_item_key":"ABC12345"}' },
+      }),
+      { existing_zotero_item_key: "ABC12345" },
+    );
+    assert.equal(
+      extractHttpErrorBody({ xmlhttp: { responseText: "not-json" } }),
+      null,
+    );
+
+    env.httpHandler = async () => ({
+      response: { data: [], server_time: "", has_more: false },
+    });
+    const api = new MisciteApiClient({ sleep: async () => {} });
+    await api.listItems(undefined, undefined, true);
+    await api.listCollections(undefined, true);
+    await api.createCollection("MyFolder", undefined, {
+      zotero_collection_key: "COLKEY01",
+    });
+
+    assert.ok(env.httpCalls[0].url.includes("include_deleted=true"));
+    assert.ok(env.httpCalls[1].url.includes("include_deleted=true"));
+    const createBody = JSON.parse(env.httpCalls[2].options?.body as string);
+    assert.equal(createBody.zotero_collection_key, "COLKEY01");
   });
 });

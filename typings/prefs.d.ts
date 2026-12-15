@@ -16,12 +16,18 @@ declare namespace _ZoteroTypes {
       "itemKeyMap": string;
       "collectionKeyMap": string;
       "collectionMetaMap": string;
+      "itemSyncSnapshot": string;
+      "collectionSyncSnapshot": string;
+      "pendingZoteroKeys": string;
+      "pendingZoteroColKeys": string;
+      "restoredItemKeys": string;
       "fileKeyMap": string;
       "noteKeyMap": string;
       "deleteQueue": string;
       "retryPullIds": string;
       "retryPushKeys": string;
       "dirtyCollectionItemKeys": string;
+      "dirtyCollectionItemTimes": string;
       "skippedFileHashes": string;
       "lastSyncStatus": string;
       "showSyncNotifications": boolean;
