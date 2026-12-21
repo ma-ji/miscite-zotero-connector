@@ -163,8 +163,8 @@ export class MockZoteroItem {
     return this.filePath ?? false;
   }
 
-  async saveTx(opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
-    this.saveTxCalls.push(opts);
+  async save(opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
+    this.env.requireTransaction();
     if (this.saveTxError) throw this.saveTxError;
     if (!opts?.skipDateModifiedUpdate && this.env.bumpDateModifiedOnSave) {
       this.dateModified = formatSqlUtc(new Date());
@@ -172,8 +172,13 @@ export class MockZoteroItem {
     return this.id;
   }
 
-  async eraseTx(opts?: { skipDeleteLog?: boolean }): Promise<boolean> {
-    this.eraseTxCalls.push(opts);
+  async saveTx(opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
+    this.saveTxCalls.push(opts);
+    return this.env.executeTransaction(() => this.save(opts));
+  }
+
+  async erase(_opts?: { skipDeleteLog?: boolean }): Promise<boolean> {
+    this.env.requireTransaction();
     this.deleted = true;
     for (const colId of this.collections) {
       const col = this.env.collections.get(colId);
@@ -182,6 +187,11 @@ export class MockZoteroItem {
     this.collections = [];
     this.env.items.delete(this.id);
     return true;
+  }
+
+  async eraseTx(opts?: { skipDeleteLog?: boolean }): Promise<boolean> {
+    this.eraseTxCalls.push(opts);
+    return this.env.executeTransaction(() => this.erase(opts));
   }
 }
 
@@ -230,17 +240,55 @@ export class MockZoteroCollection {
     return this.itemIds.has(itemId);
   }
 
-  async addItem(itemId: number): Promise<void> {
-    this.itemIds.add(itemId);
-    const item = this.env.items.get(itemId);
-    if (item && !item.collections.includes(this.id)) {
-      item.collections.push(this.id);
+  async addItem(
+    itemId: number,
+    opts?: { skipDateModifiedUpdate?: boolean },
+  ): Promise<void> {
+    return this.addItems([itemId], opts);
+  }
+
+  async addItems(
+    itemIds: number[],
+    opts?: { skipDateModifiedUpdate?: boolean },
+  ): Promise<void> {
+    if (!itemIds || itemIds.length === 0) return;
+    this.env.requireTransaction();
+    const saveOpts = { ...(opts ?? {}), skipDateModifiedUpdate: true };
+    for (const itemId of itemIds) {
+      if (this.itemIds.has(itemId)) continue;
+      this.itemIds.add(itemId);
+      const item = this.env.items.get(itemId);
+      if (item) {
+        if (!item.collections.includes(this.id)) {
+          item.collections.push(this.id);
+        }
+        await item.save(saveOpts);
+      }
     }
   }
 
-  async addItems(itemIds: number[]): Promise<void> {
-    for (const id of itemIds) {
-      await this.addItem(id);
+  async removeItem(
+    itemId: number,
+    opts?: { skipDateModifiedUpdate?: boolean },
+  ): Promise<void> {
+    return this.removeItems([itemId], opts);
+  }
+
+  async removeItems(
+    itemIds: number[],
+    opts?: { skipDateModifiedUpdate?: boolean },
+  ): Promise<void> {
+    if (!itemIds || itemIds.length === 0) return;
+    this.env.requireTransaction();
+    const saveOpts = { ...(opts ?? {}), skipDateModifiedUpdate: true };
+    for (const itemId of itemIds) {
+      if (!this.itemIds.has(itemId)) continue;
+      this.itemIds.delete(itemId);
+      const item = this.env.items.get(itemId);
+      if (item) {
+        item.collections = item.collections.filter((id) => id !== this.id);
+        await item.save(saveOpts);
+      }
     }
   }
 
@@ -277,7 +325,8 @@ export class MockZoteroCollection {
     return out;
   }
 
-  async saveTx(opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
+  async save(opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
+    this.env.requireTransaction();
     if (this.saveTxError) throw this.saveTxError;
     if (!opts?.skipDateModifiedUpdate && this.env.bumpDateModifiedOnSave) {
       this.dateModified = formatSqlUtc(new Date());
@@ -286,20 +335,36 @@ export class MockZoteroCollection {
     return this.id;
   }
 
-  async eraseTx(opts?: { skipDeleteLog?: boolean }): Promise<void> {
-    this.eraseTxCalls.push(opts);
+  async saveTx(opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
+    return this.env.executeTransaction(() => this.save(opts));
+  }
+
+  async erase(_opts?: { skipDeleteLog?: boolean }): Promise<void> {
+    this.env.requireTransaction();
     if (this.eraseTxError) throw this.eraseTxError;
     // Mirror real Zotero cascade: erasing a parent also deletes its descendants
     const descendants = this.getDescendents(false, "collection");
+    const deletedIds = new Set<number>([this.id]);
     for (const desc of descendants) {
+      deletedIds.add(desc.id);
       const sub = this.env.collections.get(desc.id);
       if (sub) {
         sub.deleted = true;
         this.env.collections.delete(sub.id);
       }
     }
+    for (const item of this.env.items.values()) {
+      if (item.collections.some((c) => deletedIds.has(c))) {
+        item.collections = item.collections.filter((c) => !deletedIds.has(c));
+      }
+    }
     this.deleted = true;
     this.env.collections.delete(this.id);
+  }
+
+  async eraseTx(opts?: { skipDeleteLog?: boolean }): Promise<void> {
+    this.eraseTxCalls.push(opts);
+    return this.env.executeTransaction(() => this.erase(opts));
   }
 }
 
@@ -311,6 +376,8 @@ export type MockHttpHandler = (
 
 export class MockZoteroEnv {
   private _idCounter = 100;
+  private _inTransaction = false;
+  transactionCount = 0;
   prefs = new Map<string, unknown>();
   prefGetCounts = new Map<string, number>();
   items = new Map<number, MockZoteroItem>();
@@ -409,6 +476,49 @@ export class MockZoteroEnv {
     return col;
   }
 
+  /**
+   * Fixture helper to seed initial collection<->item membership directly in
+   * tests without going through runtime DB APIs.
+   */
+  seedCollectionItems(
+    col: MockZoteroCollection,
+    itemIds: number | number[],
+  ): void {
+    const ids = Array.isArray(itemIds) ? itemIds : [itemIds];
+    for (const itemId of ids) {
+      col.itemIds.add(itemId);
+      const item = this.items.get(itemId);
+      if (item && !item.collections.includes(col.id)) {
+        item.collections.push(col.id);
+      }
+    }
+  }
+
+  inTransaction(): boolean {
+    return this._inTransaction;
+  }
+
+  requireTransaction(): void {
+    if (!this._inTransaction) {
+      throw new Error("Not in transaction");
+    }
+  }
+
+  async executeTransaction<T>(func: () => T | Promise<T>): Promise<T> {
+    if (this._inTransaction) {
+      throw new Error(
+        "Nested Zotero.DB.executeTransaction() deadlocks in Zotero",
+      );
+    }
+    this._inTransaction = true;
+    this.transactionCount++;
+    try {
+      return await func();
+    } finally {
+      this._inTransaction = false;
+    }
+  }
+
   installGlobals(): void {
     installMockGlobals(this);
   }
@@ -422,10 +532,10 @@ function installMockGlobals(env: MockZoteroEnv): void {
         dateModified: formatSqlUtc(new Date()),
       });
     }
-    override async saveTx(opts?: {
+    override async save(opts?: {
       skipDateModifiedUpdate?: boolean;
     }): Promise<number> {
-      await super.saveTx(opts);
+      await super.save(opts);
       env.items.set(this.id, this);
       if (this.itemType === "note" && this.parentKey) {
         for (const candidate of env.items.values()) {
@@ -501,6 +611,17 @@ function installMockGlobals(env: MockZoteroEnv): void {
   }
 
   const ZoteroMock = {
+    DB: {
+      executeTransaction<T>(func: () => T | Promise<T>): Promise<T> {
+        return env.executeTransaction(func);
+      },
+      inTransaction(): boolean {
+        return env.inTransaction();
+      },
+      requireTransaction(): void {
+        env.requireTransaction();
+      },
+    },
     Libraries: { userLibraryID: 1 },
     Users: {
       getCurrentUserID(): number {
@@ -556,9 +677,33 @@ function installMockGlobals(env: MockZoteroEnv): void {
         }
         return undefined;
       },
-      async trashTx(id: number): Promise<void> {
-        const item = env.items.get(id);
-        if (item) item.deleted = true;
+      async trash(ids: number | number[]): Promise<void> {
+        env.requireTransaction();
+        const list = Array.isArray(ids) ? ids : [ids];
+        for (const id of list) {
+          const item = env.items.get(id);
+          if (item) item.deleted = true;
+        }
+      },
+      async trashTx(ids: number | number[]): Promise<void> {
+        return env.executeTransaction(() => ZoteroMock.Items.trash(ids));
+      },
+      async erase(
+        ids: number | number[],
+        opts?: { skipDeleteLog?: boolean },
+      ): Promise<void> {
+        env.requireTransaction();
+        const list = Array.isArray(ids) ? ids : [ids];
+        for (const id of list) {
+          const item = env.items.get(id);
+          if (item) await item.erase(opts);
+        }
+      },
+      async eraseTx(
+        ids: number | number[],
+        opts?: { skipDeleteLog?: boolean },
+      ): Promise<void> {
+        return env.executeTransaction(() => ZoteroMock.Items.erase(ids, opts));
       },
     },
     Collections: {
@@ -588,6 +733,17 @@ function installMockGlobals(env: MockZoteroEnv): void {
         }
         return undefined;
       },
+      async erase(
+        ids: number | number[],
+        opts?: { skipDeleteLog?: boolean },
+      ): Promise<void> {
+        env.requireTransaction();
+        const list = Array.isArray(ids) ? ids : [ids];
+        for (const id of list) {
+          const col = env.collections.get(id);
+          if (col) await col.erase(opts);
+        }
+      },
     },
     Attachments: {
       async importFromFile(opts: {
@@ -596,23 +752,25 @@ function installMockGlobals(env: MockZoteroEnv): void {
         parentItemID: number;
         contentType: string;
       }): Promise<MockZoteroItem> {
-        const filename = basename(opts.file);
-        const data = env.files.get(opts.file) ?? new Uint8Array();
-        const storedPath = `/zotero-storage/${env.nextId()}/${filename}`;
-        env.files.set(storedPath, data);
-        const att = env.addItem({
-          libraryID: opts.libraryID,
-          itemType: "attachment",
-          filePath: storedPath,
-          attachmentFilename: filename,
-          attachmentContentType: opts.contentType,
-          dateModified: formatSqlUtc(new Date()),
+        return env.executeTransaction(async () => {
+          const filename = basename(opts.file);
+          const data = env.files.get(opts.file) ?? new Uint8Array();
+          const storedPath = `/zotero-storage/${env.nextId()}/${filename}`;
+          env.files.set(storedPath, data);
+          const att = env.addItem({
+            libraryID: opts.libraryID,
+            itemType: "attachment",
+            filePath: storedPath,
+            attachmentFilename: filename,
+            attachmentContentType: opts.contentType,
+            dateModified: formatSqlUtc(new Date()),
+          });
+          const parent = env.items.get(opts.parentItemID);
+          if (parent) {
+            parent.attachments.push(att.id);
+          }
+          return att;
         });
-        const parent = env.items.get(opts.parentItemID);
-        if (parent) {
-          parent.attachments.push(att.id);
-        }
-        return att;
       },
     },
     getTempDirectory(): { path: string } {

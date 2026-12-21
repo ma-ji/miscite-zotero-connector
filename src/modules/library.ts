@@ -38,18 +38,33 @@ function _collectionRichness(col: Zotero.Collection): number {
   return itemCount + subCount;
 }
 
-async function _addItemsToCollection(
+/**
+ * Add one or more items to a collection inside a Zotero DB transaction.
+ *
+ * In Zotero 7–10, both `Zotero.Collection.prototype.addItems()` and
+ * `addItem()` call `Zotero.DB.requireTransaction()` and throw
+ * `Error("Not in transaction")` unless executed inside
+ * `Zotero.DB.executeTransaction(...)`.
+ */
+export async function addItemsToCollection(
   col: Zotero.Collection,
   itemIds: number[],
 ): Promise<void> {
-  const toAdd = itemIds.filter((id) => !col.hasItem(id));
+  const toAdd = Array.from(new Set(itemIds)).filter((id) => !col.hasItem(id));
   if (toAdd.length === 0) return;
-  if (typeof (col as { addItems?: unknown }).addItems === "function") {
-    await col.addItems(toAdd);
-    return;
-  }
-  for (const itemId of toAdd) {
-    await col.addItem(itemId);
+  setSuppressDeleteNotifier(true);
+  try {
+    await Zotero.DB.executeTransaction(async () => {
+      if (typeof (col as { addItems?: unknown }).addItems === "function") {
+        await col.addItems(toAdd, { skipDateModifiedUpdate: true });
+        return;
+      }
+      for (const itemId of toAdd) {
+        await col.addItem(itemId, { skipDateModifiedUpdate: true });
+      }
+    });
+  } finally {
+    setSuppressDeleteNotifier(false);
   }
 }
 
@@ -102,7 +117,7 @@ export async function reconcileRootCollections(
           ? loser.getChildItems(true)
           : [];
       if (childItems.length > 0) {
-        await _addItemsToCollection(winner, childItems);
+        await addItemsToCollection(winner, childItems);
       }
 
       // Re-parent all direct child collections under the winning root

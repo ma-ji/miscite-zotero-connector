@@ -1,6 +1,10 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
+  addItemsToCollection,
+  reconcileRootCollections,
+} from "../src/modules/library";
+import {
   SyncEngine,
   floorToWholeSecondsMs,
   getEffectiveModifiedDate,
@@ -205,7 +209,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
       fields: { title: "Old Title" },
       saveTxError: new Error("DB locked"),
     });
-    env.collections.get(rootColId)!.addItem(failingLocal.id);
+    env.seedCollectionItems(env.collections.get(rootColId)!, failingLocal.id);
     env.setPref("itemKeyMap", JSON.stringify({ m42: "FAIL_PULL" }));
 
     const serverItem = makeServerItem({
@@ -417,7 +421,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
       fields: { title: "Local Paper" },
       attachments: [att.id],
     });
-    env.collections.get(rootColId)!.addItem(localItem.id);
+    env.seedCollectionItems(env.collections.get(rootColId)!, localItem.id);
     env.setPref("itemKeyMap", JSON.stringify({ m50: "PUSH_ITEM" }));
 
     let failUpdate = true;
@@ -562,9 +566,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     });
 
     const root = env.collections.get(rootColId)!;
-    root.addItem(itemA.id);
-    root.addItem(itemB.id);
-    root.addItem(itemC.id);
+    env.seedCollectionItems(root, [itemA.id, itemB.id, itemC.id]);
     env.setPref(
       "itemKeyMap",
       JSON.stringify({ m1: "PARENT_A", m2: "PARENT_B", m3: "PARENT_C" }),
@@ -863,8 +865,8 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
       fields: { title: "Subfolder Paper" },
       collections: [subUnderReadlist.id, localOwnPubs.id],
     });
-    await subUnderReadlist.addItem(item.id);
-    await localOwnPubs.addItem(item.id);
+    env.seedCollectionItems(subUnderReadlist, item.id);
+    env.seedCollectionItems(localOwnPubs, item.id);
     env.setPref("itemKeyMap", JSON.stringify({ m88: "SUB_ITEM" }));
 
     const pushedColCreates: string[] = [];
@@ -972,7 +974,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
       fields: { title: "Old Dragged Paper" },
       collections: [proj.id],
     });
-    await proj.addItem(oldDragged.id);
+    env.seedCollectionItems(proj, oldDragged.id);
 
     const movedSynced = env.addItem({
       key: "MOVED_SYNCED",
@@ -980,7 +982,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
       fields: { title: "Moved Paper" },
       collections: [proj.id],
     });
-    await proj.addItem(movedSynced.id);
+    env.seedCollectionItems(proj, movedSynced.id);
     env.setPref("itemKeyMap", JSON.stringify({ m44: "MOVED_SYNCED" }));
     env.setPref("dirtyCollectionItemKeys", JSON.stringify(["MOVED_SYNCED"]));
 
@@ -1139,7 +1141,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     zItem.notes.push(syncedNote2.id);
     env.setPref("noteKeyMap", JSON.stringify({ m70: syncedNote2.key }));
     env.setPref("pushWatermark", "2026-06-01T15:00:00.000Z");
-    await root.addItem(zItem.id);
+    env.seedCollectionItems(root, zItem.id);
 
     let pushedPayload: Partial<MisciteItem> | null = null;
     const api4 = makeStubApi({
@@ -1226,7 +1228,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
       key: "CHILD_ITEM",
       collections: [childCol.id],
     });
-    await childCol.addItem(childItem.id);
+    env.seedCollectionItems(childCol, childItem.id);
     env.setPref(
       "collectionKeyMap",
       JSON.stringify({ m10: parentCol.id, m11: childCol.id }),
@@ -1390,8 +1392,8 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Mirror Paper", abstractNote: "" },
       collections: [root.id, colB.id],
     });
-    await root.addItem(localItem.id);
-    await colB.addItem(localItem.id);
+    env.seedCollectionItems(root, localItem.id);
+    env.seedCollectionItems(colB, localItem.id);
 
     // Baseline snapshot says last sync had [ColA (20)] at T1.
     // Zotero Sync moved item to ColB (21) while this PC was closed (so NO live
@@ -1509,7 +1511,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Deleted On Server" },
       collections: [root.id],
     });
-    await root.addItem(serverDeletedItem.id);
+    env.seedCollectionItems(root, serverDeletedItem.id);
     // Unmapped lagging copy on PC-B whose zotero_item_key was tombstoned on PC-A (POST gets 410 Gone)
     const laggingCopy = env.addItem({
       key: "LAG00103",
@@ -1517,7 +1519,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Lagging PC-B Copy" },
       collections: [root.id],
     });
-    await root.addItem(laggingCopy.id);
+    env.seedCollectionItems(root, laggingCopy.id);
     // Explicitly restored from local Trash -> sends allow_resurrect: true
     const restoredItem = env.addItem({
       key: "REST0104",
@@ -1525,7 +1527,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Explicitly Restored" },
       collections: [root.id],
     });
-    await root.addItem(restoredItem.id);
+    env.seedCollectionItems(root, restoredItem.id);
 
     env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
     env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
@@ -1629,7 +1631,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Removed From Miscite" },
       collections: [personal.id],
     });
-    await personal.addItem(removedItem.id);
+    env.seedCollectionItems(personal, removedItem.id);
 
     // Item B: solely Own publications (server-managed) -> must NOT delete
     const ownPubItem = env.addItem({
@@ -1637,7 +1639,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "My Verified Paper" },
       collections: [personal.id],
     });
-    await personal.addItem(ownPubItem.id);
+    env.seedCollectionItems(personal, ownPubItem.id);
 
     // Item C: legacy v0.2.0 item with NO snapshot -> must NOT delete
     const legacyItem = env.addItem({
@@ -1645,7 +1647,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Legacy Unrooted Item" },
       collections: [personal.id],
     });
-    await personal.addItem(legacyItem.id);
+    env.seedCollectionItems(personal, legacyItem.id);
 
     env.setPref(
       "itemKeyMap",
@@ -1799,7 +1801,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       key: "TWINROOT",
       fields: { title: "Item in Twin Root" },
     });
-    await twinRoot.addItem(twinRootItem.id);
+    env.seedCollectionItems(twinRoot, twinRootItem.id);
 
     // Helper to create items quickly
     const mkItem = (k: string) =>
@@ -1831,10 +1833,10 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       name: "_to-verify",
       parentKey: llm2.key,
     });
-    await llm1.addItems([i1.id, i2.id]);
-    await llm2.addItems([i1.id, i2.id]);
-    await toVer1.addItem(i1.id);
-    await toVer2.addItem(i2.id);
+    env.seedCollectionItems(llm1, [i1.id, i2.id]);
+    env.seedCollectionItems(llm2, [i1.id, i2.id]);
+    env.seedCollectionItems(toVer1, i1.id);
+    env.seedCollectionItems(toVer2, i2.id);
 
     // Case 2: npo_wayback populated twins (37YZQQHU & KCUV3QHS)
     const npo1 = env.addCollection({
@@ -1847,8 +1849,8 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       name: "npo_wayback",
       parentKey: root.key,
     });
-    await npo1.addItems([i1.id, i3.id]);
-    await npo2.addItems([i1.id, i3.id]);
+    env.seedCollectionItems(npo1, [i1.id, i3.id]);
+    env.seedCollectionItems(npo2, [i1.id, i3.id]);
 
     // Case 3: platform_validity populated (ERH7QZU5) vs empty (7W6L37RF)
     const platPop = env.addCollection({
@@ -1861,7 +1863,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       name: "platform_validity",
       parentKey: root.key,
     });
-    await platPop.addItems([i1.id, i2.id]);
+    env.seedCollectionItems(platPop, [i1.id, i2.id]);
 
     // Case 4: prosocial_ai populated (UYESPEFM) vs empty (833EA54K)
     const prosPop = env.addCollection({
@@ -1874,7 +1876,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       name: "prosocial_ai",
       parentKey: root.key,
     });
-    await prosPop.addItem(i3.id);
+    env.seedCollectionItems(prosPop, i3.id);
 
     // Case 5: Readlist (VV3R2UM9) vs lowercase readlist (LNGW5SDG) with unique item i5
     const readUpper = env.addCollection({
@@ -1887,8 +1889,8 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       name: "readlist",
       parentKey: root.key,
     });
-    await readUpper.addItems([i1.id, i4.id]);
-    await readLower.addItems([i1.id, i5.id]);
+    env.seedCollectionItems(readUpper, [i1.id, i4.id]);
+    env.seedCollectionItems(readLower, [i1.id, i5.id]);
 
     // Case 6: Extra unmapped folder whose server POST idempotently returns m20 (map-flip guard!)
     const extraAlias = env.addCollection({
@@ -1896,7 +1898,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       name: "npo_wayback_alias",
       parentKey: root.key,
     });
-    await extraAlias.addItem(i4.id);
+    env.seedCollectionItems(extraAlias, i4.id);
 
     env.setPref("pushWatermark", "2026-06-01T12:00:00.000Z");
 
@@ -2125,7 +2127,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Cleared Fields Paper", DOI: "", abstractNote: "" },
       collections: [root.id],
     });
-    await root.addItem(clearedLocal.id);
+    env.seedCollectionItems(root, clearedLocal.id);
 
     // Item 2: server explicitly cleared doi that was previously populated
     const clearedServer = env.addItem({
@@ -2134,7 +2136,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Server Cleared DOI", DOI: "10.1000/wrong" },
       collections: [root.id],
     });
-    await root.addItem(clearedServer.id);
+    env.seedCollectionItems(root, clearedServer.id);
 
     env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
     env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
@@ -2206,7 +2208,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Deleted On Server" },
       collections: [root.id],
     });
-    await root.addItem(srvDel.id);
+    env.seedCollectionItems(root, srvDel.id);
     env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
     env.setPref(
       "itemKeyMap",
@@ -2294,8 +2296,8 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       notes: [childNote.id],
     });
     childNote.parentKey = item.key;
-    await root.addItem(item.id);
-    await colB.addItem(item.id);
+    env.seedCollectionItems(root, item.id);
+    env.seedCollectionItems(colB, item.id);
 
     env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
     env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
@@ -2438,8 +2440,8 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Moved From ColA To Pending ColX" },
       collections: [root.id, col10.id],
     });
-    await root.addItems([item1.id, item2.id, item3.id]);
-    await col10.addItems([item2.id, item3.id]);
+    env.seedCollectionItems(root, [item1.id, item2.id, item3.id]);
+    env.seedCollectionItems(col10, [item2.id, item3.id]);
 
     env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
     env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
@@ -2658,7 +2660,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Item B" },
       collections: [root.id],
     });
-    await root.addItems([itemA.id, itemB.id]);
+    env.seedCollectionItems(root, [itemA.id, itemB.id]);
 
     env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
     env.setPref(
@@ -2708,7 +2710,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       fields: { title: "Rescued Child Item" },
       collections: [childCol.id],
     });
-    await childCol.addItem(rescuedItem.id);
+    env.seedCollectionItems(childCol, rescuedItem.id);
 
     // Arrived pending Zotero-Synced item that was deleted (410) on server in the meantime
     const arrivedGone = env.addItem({
@@ -2765,5 +2767,203 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     assert.equal(arrivedGone.deleted, true);
     assert.equal(getKeyMap("itemKeyMap")["m250"], undefined);
     assert.deepEqual(getPendingZoteroKeys(), {});
+  });
+
+  it("enforces Zotero.DB transaction invariants in mock and wraps addItemsToCollection / reconcileRootCollections in transactions", async () => {
+    const root = env.collections.get(rootColId)!;
+    const itemA = env.addItem({
+      key: "TXITEM01",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Tx Paper A" },
+    });
+    const itemB = env.addItem({
+      key: "TXITEM02",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Tx Paper B" },
+    });
+
+    // Non-Tx Zotero write APIs MUST reject with "Not in transaction" outside executeTransaction
+    await assert.rejects(() => root.addItems([itemA.id]), /Not in transaction/);
+    await assert.rejects(() => root.addItem(itemA.id), /Not in transaction/);
+    await assert.rejects(
+      () => root.removeItems([itemA.id]),
+      /Not in transaction/,
+    );
+    await assert.rejects(() => root.removeItem(itemA.id), /Not in transaction/);
+    await assert.rejects(() => itemA.save(), /Not in transaction/);
+    await assert.rejects(() => itemA.erase(), /Not in transaction/);
+    await assert.rejects(() => root.save(), /Not in transaction/);
+    await assert.rejects(() => root.erase(), /Not in transaction/);
+    await assert.rejects(
+      () =>
+        (
+          Zotero.Items as unknown as {
+            trash: (id: number) => Promise<void>;
+          }
+        ).trash(itemA.id),
+      /Not in transaction/,
+    );
+    await assert.rejects(
+      () =>
+        (
+          Zotero.Items as unknown as {
+            erase: (id: number) => Promise<void>;
+          }
+        ).erase(itemA.id),
+      /Not in transaction/,
+    );
+    await assert.rejects(
+      () =>
+        (
+          Zotero.Collections as unknown as {
+            erase: (id: number) => Promise<void>;
+          }
+        ).erase(root.id),
+      /Not in transaction/,
+    );
+
+    // Nested executeTransaction / *Tx inside executeTransaction MUST reject (deadlocks in Zotero)
+    await assert.rejects(
+      () =>
+        Zotero.DB.executeTransaction(async () => {
+          await itemA.saveTx();
+        }),
+      /Nested Zotero\.DB\.executeTransaction/,
+    );
+
+    // addItemsToCollection wraps batch addItems inside a single DB transaction without bumping dateModified
+    env.bumpDateModifiedOnSave = true;
+    const txBefore = env.transactionCount;
+    await addItemsToCollection(root as unknown as Zotero.Collection, [
+      itemA.id,
+      itemA.id,
+      itemB.id,
+    ]);
+    assert.equal(env.transactionCount, txBefore + 1);
+    assert.equal(Zotero.DB.inTransaction(), false);
+    assert.equal(root.hasItem(itemA.id), true);
+    assert.equal(root.hasItem(itemB.id), true);
+    assert.equal(itemA.dateModified, "2026-06-01 10:00:00");
+    assert.equal(itemB.dateModified, "2026-06-01 10:00:00");
+
+    // Also verify single-item fallback when col.addItems is unavailable
+    const fallbackCol = env.addCollection({
+      key: "FBCOL001",
+      name: "FallbackCol",
+      parentKey: root.key,
+    });
+    const fallbackProxy = {
+      id: fallbackCol.id,
+      hasItem: (id: number) => fallbackCol.hasItem(id),
+      addItem: (id: number, opts?: { skipDateModifiedUpdate?: boolean }) =>
+        fallbackCol.addItem(id, opts),
+    } as unknown as Zotero.Collection;
+    const txBeforeFallback = env.transactionCount;
+    await addItemsToCollection(fallbackProxy, [itemA.id, itemB.id]);
+    assert.equal(env.transactionCount, txBeforeFallback + 1);
+    assert.equal(fallbackCol.hasItem(itemA.id), true);
+    assert.equal(fallbackCol.hasItem(itemB.id), true);
+
+    // Duplicate top-level "miscite.review" root reconciliation runs cleanly inside transactions
+    const dupRoot = env.addCollection({
+      key: "ZZZ_DUPR",
+      name: "miscite.review",
+      parentKey: false,
+    });
+    const dupItem = env.addItem({
+      key: "DUPITEM1",
+      dateModified: "2026-06-01 09:00:00",
+      fields: { title: "Dup Root Item" },
+    });
+    env.seedCollectionItems(dupRoot, dupItem.id);
+    const winningId = await reconcileRootCollections(1);
+    assert.equal(winningId, root.id);
+    assert.equal(root.hasItem(dupItem.id), true);
+    assert.equal(dupRoot.deleted, true);
+    assert.equal(dupItem.dateModified, "2026-06-01 09:00:00");
+    assert.equal(Zotero.DB.inTransaction(), false);
+  });
+
+  it("completes create, subcollection root-adoption, and duplicate-merge sync paths strictly inside Zotero.DB transactions", async () => {
+    const root = env.collections.get(rootColId)!;
+    const subA = env.addCollection({
+      key: "AAA_SUB1",
+      name: "Project",
+      parentKey: root.key,
+    });
+    const subB = env.addCollection({
+      key: "ZZZ_SUB2",
+      name: "Project",
+      parentKey: root.key,
+    });
+    // Item present only in duplicate subB (not yet in rootCol) -> hits both _mergeCollectionIntoWinner and _pushItems root adoption
+    const localOnlyInSub = env.addItem({
+      key: "SUBONLY1",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Subcollection Only Paper" },
+    });
+    env.seedCollectionItems(subB, localOnlyInSub.id);
+
+    env.bumpDateModifiedOnSave = true;
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "AAA_SUB1",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [
+          makeServerItem({
+            id: 500,
+            title: "Brand New Pulled Paper",
+            collection_ids: [10],
+            updated_at: "2026-06-01T11:00:00Z",
+            collections_updated_at: "2026-06-01T11:00:00Z",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      createItem: async (payload: CreateItemRequest) => ({
+        data: makeServerItem({
+          id: 501,
+          title: payload.title,
+          zotero_item_key: payload.zotero_item_key,
+          collection_ids: payload.collection_ids ?? [10],
+          updated_at: "2026-06-01T12:00:01Z",
+          collections_updated_at: "2026-06-01T12:00:01Z",
+        }),
+        server_time: "2026-06-01T12:00:01Z",
+        has_more: false,
+      }),
+    });
+
+    const txStart = env.transactionCount;
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    assert.equal(res.created, 2);
+    assert.ok(env.transactionCount > txStart);
+    assert.equal(Zotero.DB.inTransaction(), false);
+    assert.equal(subB.deleted, true);
+    assert.equal(subA.hasItem(localOnlyInSub.id), true);
+    assert.equal(root.hasItem(localOnlyInSub.id), true);
+    assert.equal(localOnlyInSub.dateModified, "2026-06-01 10:00:00");
+    // Newly created pulled item also landed in both rootCol and Project
+    const pulledKey = getKeyMap("itemKeyMap")["m500"] as string;
+    const pulledItem = Zotero.Items.getByLibraryAndKey(1, pulledKey);
+    assert.ok(pulledItem);
+    assert.equal(root.hasItem(pulledItem.id), true);
+    assert.equal(subA.hasItem(pulledItem.id), true);
   });
 });

@@ -138,6 +138,53 @@ describe("Zotero 7–10 compatibility contracts and runtime guards", () => {
     }
   });
 
+  it("never calls non-Tx Zotero DB write methods outside Zotero.DB.executeTransaction in src/", () => {
+    const alwaysForbidden: Array<[RegExp, string]> = [
+      [/\.save\s*\(/, "use saveTx() instead of non-Tx save()"],
+      [/\.erase\s*\(/, "use eraseTx() instead of non-Tx erase()"],
+      [
+        /Zotero\.Items\.trash\s*\(/,
+        "use Zotero.Items.trashTx() instead of non-Tx trash()",
+      ],
+      [
+        /Zotero\.Items\.erase\s*\(/,
+        "use eraseTx() instead of non-Tx Zotero.Items.erase()",
+      ],
+      [
+        /Zotero\.Collections\.erase\s*\(/,
+        "use eraseTx() instead of non-Tx Zotero.Collections.erase()",
+      ],
+      [
+        /\.removeItems?\s*\(/,
+        "Collection.removeItem(s) requires Zotero.DB.executeTransaction",
+      ],
+    ];
+
+    for (const filePath of collectTsFiles(join(REPO_ROOT, "src"))) {
+      const content = readFileSync(filePath, "utf8");
+      for (const [pattern, reason] of alwaysForbidden) {
+        assert.doesNotMatch(
+          content,
+          pattern,
+          `${filePath} violates Zotero transaction rule (${reason})`,
+        );
+      }
+      if (!filePath.endsWith(join("modules", "library.ts"))) {
+        assert.doesNotMatch(
+          content,
+          /\.addItems?\s*\(/,
+          `${filePath} must use addItemsToCollection() from library.ts (wrapped in Zotero.DB.executeTransaction) instead of direct col.addItem(s)()`,
+        );
+      } else {
+        assert.match(
+          content,
+          /Zotero\.DB\.executeTransaction\s*\(/,
+          "library.ts must wrap col.addItem(s) inside Zotero.DB.executeTransaction()",
+        );
+      }
+    }
+  });
+
   it("creates and cancels XPCOM nsITimer when available and falls back to main window timers", () => {
     let initArgs: { delay: number; type: number } | null = null;
     let cancelled = false;

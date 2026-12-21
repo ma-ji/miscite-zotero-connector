@@ -31,7 +31,11 @@ import {
   shortOpenAlexId,
   zoteroToMisciteData,
 } from "./field-mapper";
-import { getLibraryID, getRootCollectionID } from "./library";
+import {
+  addItemsToCollection,
+  getLibraryID,
+  getRootCollectionID,
+} from "./library";
 import {
   hasSyncableUnmappedAttachment,
   pullFiles,
@@ -2121,20 +2125,7 @@ export class SyncEngine {
     col: Zotero.Collection,
     itemIds: number[],
   ): Promise<void> {
-    const toAdd = itemIds.filter((id) => !col.hasItem(id));
-    if (toAdd.length === 0) return;
-    setSuppressDeleteNotifier(true);
-    try {
-      if (typeof (col as { addItems?: unknown }).addItems === "function") {
-        await col.addItems(toAdd);
-        return;
-      }
-      for (const itemId of toAdd) {
-        await col.addItem(itemId);
-      }
-    } finally {
-      setSuppressDeleteNotifier(false);
-    }
+    await addItemsToCollection(col, itemIds);
   }
 
   private async _findExistingCollectionAtPath(
