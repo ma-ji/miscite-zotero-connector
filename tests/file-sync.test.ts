@@ -19,7 +19,12 @@ import {
   getFileKeyMap,
   getSkippedFileHashes,
 } from "../src/modules/sync-state";
-import { MockZoteroEnv, sha256Of } from "./helpers/zotero-mock";
+import {
+  MockZoteroEnv,
+  makeStrictGeckoXhr,
+  sha256Of,
+} from "./helpers/zotero-mock";
+import { extractHttpErrorBody } from "../src/modules/miscite-api";
 
 function makeApi(
   overrides: Partial<Record<keyof MisciteApiClient, (...args: any[]) => any>>,
@@ -522,5 +527,83 @@ describe("file-sync hardening (allowlist, 50 MiB, single-read, replace, sanitize
     assert.equal(uploads, 2);
     assert.equal(deletes, 0);
     assert.equal(remoteFiles.length, 2);
+  });
+
+  it("handles strict Gecko arraybuffer download errors and json upload 413/415 errors without InvalidStateError", async () => {
+    const bytes = new TextEncoder().encode("%PDF-1.7 strict xhr test");
+    env.files.set("/zotero/strict.pdf", bytes);
+    const att = env.addItem({
+      key: "ATT_STRICT",
+      itemType: "attachment",
+      filePath: "/zotero/strict.pdf",
+      attachmentFilename: "strict.pdf",
+    });
+    const parent = env.addItem({
+      key: "PARENT_STRICT",
+      attachments: [att.id],
+    });
+
+    const dlXhr = makeStrictGeckoXhr({
+      status: 404,
+      responseType: "arraybuffer",
+      response: new TextEncoder().encode(
+        JSON.stringify({ detail: "Blob missing" }),
+      ).buffer,
+    });
+    const uploadXhr = makeStrictGeckoXhr({
+      status: 415,
+      responseType: "json",
+      response: { detail: "Unsupported media type" },
+    });
+
+    const api = makeApi({
+      listItemFiles: async () => ({
+        data: [
+          {
+            id: 4040,
+            item_id: 1,
+            filename: "missing.pdf",
+            content_type: "application/pdf",
+            file_size: 100,
+            sha256: sha256Of("missing"),
+            source: "upload",
+            created_at: "2026-06-01T12:00:00Z",
+          },
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      downloadFile: async () => {
+        const err = new Error("HTTP 404") as Error & {
+          status: number;
+          xmlhttp: unknown;
+        };
+        err.status = 404;
+        err.xmlhttp = dlXhr;
+        assert.deepEqual(extractHttpErrorBody(err), { detail: "Blob missing" });
+        throw err;
+      },
+      uploadFile: async () => {
+        const err = new Error("HTTP 415") as Error & {
+          status: number;
+          xmlhttp: unknown;
+        };
+        err.status = 415;
+        err.xmlhttp = uploadXhr;
+        assert.deepEqual(extractHttpErrorBody(err), {
+          detail: "Unsupported media type",
+        });
+        throw err;
+      },
+    });
+
+    const pr = await pullFiles(api, 1, parent as unknown as Zotero.Item, 1);
+    assert.equal(pr.errors, 1);
+    assert.equal(pr.downloaded, 0);
+
+    const ur = await pushFiles(api, 1, parent as unknown as Zotero.Item);
+    assert.equal(ur.errors, 0);
+    assert.equal(ur.uploaded, 0);
+    assert.equal(getSkippedFileHashes()["ATT_STRICT"], sha256Of(bytes));
   });
 });

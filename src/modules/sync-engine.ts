@@ -42,6 +42,7 @@ import {
   pushFiles,
 } from "./file-sync";
 import {
+  flushSyncState,
   getCollectionMetaMap,
   getCollectionSyncSnapshot,
   getDeferredConflictKeys,
@@ -53,28 +54,32 @@ import {
   getFileKeyMap,
   getItemSyncSnapshot,
   getKeyMap,
+  getLastSyncTime,
   getNoteKeyMap,
   getPendingZoteroColKeys,
   getPendingZoteroKeys,
-  getPref,
+  getPushWatermark,
   getRestoredItemKeys,
   getRetryPullIds,
   getRetryPushKeys,
   getSkippedFileHashes,
+  initSyncState,
   normalizeZoteroKey,
   registerCollectionIdKey,
   setCollectionMetaMap,
   setCollectionSyncSnapshot,
   setDeferredConflictKeys,
+  setDeleteQueue,
   setDirtyCollectionItemKeys,
   setDirtyCollectionItemTimes,
   setFileKeyMap,
   setItemSyncSnapshot,
   setKeyMap,
+  setLastSyncTime,
   setNoteKeyMap,
   setPendingZoteroColKeys,
   setPendingZoteroKeys,
-  setPref,
+  setPushWatermark,
   setRestoredItemKeys,
   setRetryPullIds,
   setRetryPushKeys,
@@ -388,6 +393,10 @@ export class SyncEngine {
     apiOverride?: MisciteApiClient,
     options: SyncOptions = {},
   ): Promise<SyncResult> {
+    // Ensure external JSON sync-state file is initialized (and migrated from
+    // legacy Zotero.Prefs if needed) before reading any maps or watermarks.
+    await initSyncState();
+
     // Reset per-cycle caches
     this._managedColIds = null;
     this._unfiledColId = null;
@@ -408,9 +417,7 @@ export class SyncEngine {
     // and populate the in-memory collectionID -> key cache for delete events.
     this._migrateCollectionKeyMap(libraryID);
 
-    const lastSync = options.fullResync
-      ? ""
-      : (getPref("lastSyncTime") as string) || "";
+    const lastSync = options.fullResync ? "" : getLastSyncTime();
     log(
       options.fullResync
         ? "Full re-sync requested (preserving local keymaps & snapshots)"
@@ -520,7 +527,7 @@ export class SyncEngine {
             this._maxWriteUpdatedAt,
           );
         }
-        setPref("lastSyncTime", nextLastSync);
+        setLastSyncTime(nextLastSync);
       } else if (pullErrors > 0) {
         log(
           `WARNING: Holding back lastSyncTime watermark due to ${pullErrors}` +
@@ -531,7 +538,7 @@ export class SyncEngine {
       // Persist client-local pushWatermark ONLY when push collections,
       // push items, and local deletes completed cleanly.
       if (pushErrors === 0) {
-        setPref("pushWatermark", new Date(pushStartFloorMs).toISOString());
+        setPushWatermark(new Date(pushStartFloorMs).toISOString());
       } else {
         log(
           `WARNING: Holding back pushWatermark due to ${pushErrors}` +
@@ -541,6 +548,8 @@ export class SyncEngine {
     } catch (err) {
       result.errors++;
       throw err;
+    } finally {
+      await flushSyncState();
     }
 
     return result;
@@ -1082,14 +1091,51 @@ export class SyncEngine {
     }
 
     // 1c. Reconcile fileKeyMap entries for trashed/purged attachments whose
-    //     parent item is NOT being deleted right now. When a server file maps
+    //     parent item is NOT being deleted right now, and prune stale/orphaned
+    //     entries whose attachments no longer exist in Zotero or no longer
+    //     belong to any mapped/miscite.review item. When a server file maps
     //     to multiple duplicate local attachments (`extraKeys`), only enqueue
-    //     a server delete if ALL local copies are trashed/missing.
+    //     a server delete if ALL local copies are trashed.
+    const liveSyncedAttachmentKeys = new Set<string>();
+    const addSyncedItemAttachments = (zItem: Zotero.Item): void => {
+      if (zItem.deleted) return;
+      for (const attId of zItem.getAttachments()) {
+        const att = Zotero.Items.get(attId);
+        if (att?.key && !att.deleted) {
+          liveSyncedAttachmentKeys.add(att.key);
+          liveSyncedAttachmentKeys.add(normalizeZoteroKey(att.key));
+        }
+      }
+    };
+    for (const [mapKey, rawZKey] of Object.entries(itemKeyMap)) {
+      if (!mapKey.startsWith("m")) continue;
+      if (queuedKeys.has(`item:${mapKey}`)) continue;
+      const zItem = Zotero.Items.getByLibraryAndKey(libraryID, String(rawZKey));
+      if (zItem) addSyncedItemAttachments(zItem);
+    }
+    if (rootCol) {
+      const subtreeItemIds = new Set<number>(rootCol.getChildItems(true));
+      for (const desc of rootCol.getDescendents(false, "collection")) {
+        const sub = Zotero.Collections.get(desc.id);
+        if (sub && !(sub as any).deleted) {
+          for (const id of sub.getChildItems(true)) subtreeItemIds.add(id);
+        }
+      }
+      for (const id of subtreeItemIds) {
+        const zItem = Zotero.Items.get(id);
+        if (zItem) addSyncedItemAttachments(zItem);
+      }
+    }
+
     let fileKeyMapPruned = false;
     for (const [fileMapKey, entry] of Object.entries(fileKeyMap)) {
       if (!fileMapKey.startsWith("m")) continue;
       const fKeys = getFileEntryKeys(entry);
-      if (fKeys.length === 0) continue;
+      if (fKeys.length === 0) {
+        delete fileKeyMap[fileMapKey];
+        fileKeyMapPruned = true;
+        continue;
+      }
       if (
         fKeys.every(
           (fk) =>
@@ -1110,6 +1156,16 @@ export class SyncEngine {
         }
       }
       if (liveKeys.length > 0) {
+        const hasSyncedOwner = liveKeys.some(
+          (fk) =>
+            liveSyncedAttachmentKeys.has(fk) ||
+            liveSyncedAttachmentKeys.has(normalizeZoteroKey(fk)),
+        );
+        if (!hasSyncedOwner && !queuedKeys.has(`file:${fileMapKey}`)) {
+          delete fileKeyMap[fileMapKey];
+          fileKeyMapPruned = true;
+          continue;
+        }
         if (liveKeys.length < fKeys.length) {
           const [primary, ...rest] = liveKeys;
           const sha = getFileEntrySha256(entry);
@@ -1123,6 +1179,11 @@ export class SyncEngine {
       }
       if (sawTrashed) {
         enqueueWork("file", fileMapKey);
+      } else if (!queuedKeys.has(`file:${fileMapKey}`)) {
+        // Every referenced attachment key is permanently gone from Zotero and
+        // not queued for server deletion: prune stale mapping cleanly.
+        delete fileKeyMap[fileMapKey];
+        fileKeyMapPruned = true;
       }
     }
 
@@ -1305,7 +1366,7 @@ export class SyncEngine {
       (e) => !processedIds.has(`${e.type}:${e.id}`),
     );
     const merged = [...failedEntries, ...surviving];
-    setPref("deleteQueue", JSON.stringify(merged));
+    setDeleteQueue(merged);
     return { deleted, errors: failedEntries.length, remoteCollections };
   }
 
@@ -1330,7 +1391,7 @@ export class SyncEngine {
     const collectionMetaMap = getCollectionMetaMap();
     const collectionSnapshot = getCollectionSyncSnapshot();
     const pendingZoteroColKeys = getPendingZoteroColKeys();
-    const pushWatermark = (getPref("pushWatermark") as string) || "";
+    const pushWatermark = getPushWatermark();
     const pushWatermarkDate = parseZoteroUtcDate(pushWatermark);
     const zoteroSyncOn = isZoteroSyncConfigured();
 
@@ -1693,7 +1754,7 @@ export class SyncEngine {
       const filtered = currentQueue.filter(
         (e) => !(e.type === "collection" && systemDeletesToPrune.has(e.id)),
       );
-      setPref("deleteQueue", JSON.stringify(filtered));
+      setDeleteQueue(filtered);
     }
 
     // 2. Detect locally-mapped collections deleted on the server and remove
@@ -2138,7 +2199,7 @@ export class SyncEngine {
     const collectionMetaMap = getCollectionMetaMap();
     const collectionSnapshot = getCollectionSyncSnapshot();
     const pendingZoteroColKeys = getPendingZoteroColKeys();
-    const pushWatermark = (getPref("pushWatermark") as string) || "";
+    const pushWatermark = getPushWatermark();
     const sinceDate = parseZoteroUtcDate(pushWatermark);
     let remoteCollections: Map<string, MisciteCollection> | null =
       remoteCollectionsInput ?? null;
@@ -3251,7 +3312,7 @@ export class SyncEngine {
     const pendingZoteroKeys = getPendingZoteroKeys();
     const dirtyCollectionKeys = new Set<string>(getDirtyCollectionItemKeys());
     const dirtyCollectionTimes = getDirtyCollectionItemTimes();
-    const pushWatermark = (getPref("pushWatermark") as string) || "";
+    const pushWatermark = getPushWatermark();
     const pushWatermarkDate = parseZoteroUtcDate(pushWatermark);
 
     const rootColId = await getRootCollectionID();
@@ -3735,7 +3796,7 @@ export class SyncEngine {
       .map((id: number) => Zotero.Items.get(id))
       .filter((it): it is Zotero.Item => Boolean(it));
 
-    const pushWatermark = (getPref("pushWatermark") as string) || "";
+    const pushWatermark = getPushWatermark();
     const sinceMs = floorToWholeSecondsMs(
       parseZoteroUtcDate(pushWatermark).getTime(),
     );

@@ -371,6 +371,7 @@ export async function pullFiles(
   pendingFileDeleteKeys?: Set<string>,
 ): Promise<PullFilesResult> {
   const fileKeyMap = getFileKeyMap();
+  const initialFileKeyMapJson = JSON.stringify(fileKeyMap);
   const response = await api.listItemFiles(misciteItemId);
   const remoteFiles = response.data;
   let downloaded = 0;
@@ -646,7 +647,9 @@ export async function pullFiles(
     }
   }
 
-  setFileKeyMap(fileKeyMap);
+  if (JSON.stringify(fileKeyMap) !== initialFileKeyMapJson) {
+    setFileKeyMap(fileKeyMap);
+  }
   return { downloaded, errors };
 }
 
@@ -659,6 +662,7 @@ export async function pushFiles(
   zoteroItem: Zotero.Item,
 ): Promise<PushFilesResult> {
   const fileKeyMap = getFileKeyMap();
+  const initialFileKeyMapJson = JSON.stringify(fileKeyMap);
   const skippedFileHashes = getSkippedFileHashes();
   let skippedChanged = false;
 
@@ -687,7 +691,6 @@ export async function pushFiles(
   const allLocalMapped =
     localAttKeys.length === 0 || localAttKeys.every((k) => reverseMap[k]);
   if (allLocalMapped) {
-    setFileKeyMap(fileKeyMap);
     return { uploaded, errors, maxUpdatedAt };
   }
 
@@ -718,7 +721,6 @@ export async function pushFiles(
   });
 
   if (eligibleUnmapped.length === 0) {
-    setFileKeyMap(fileKeyMap);
     return { uploaded, errors, maxUpdatedAt };
   }
 
@@ -957,7 +959,9 @@ export async function pushFiles(
     }
   }
 
-  setFileKeyMap(fileKeyMap);
+  if (JSON.stringify(fileKeyMap) !== initialFileKeyMapJson) {
+    setFileKeyMap(fileKeyMap);
+  }
   if (skippedChanged) {
     setSkippedFileHashes(skippedFileHashes);
   }

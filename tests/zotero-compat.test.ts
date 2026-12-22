@@ -111,6 +111,20 @@ describe("Zotero 7–10 compatibility contracts and runtime guards", () => {
         `preferences.xhtml references undeclared pref "${match[1]}"`,
       );
     }
+    // Large sync-state maps live in external miscite-connector-state.json, NOT addon/prefs.js
+    for (const removedPref of [
+      "fileKeyMap",
+      "itemKeyMap",
+      "itemSyncSnapshot",
+      "collectionKeyMap",
+      "deleteQueue",
+    ]) {
+      assert.equal(
+        declaredPrefs.has(removedPref),
+        false,
+        `addon/prefs.js must not declare migrated sync-state pref "${removedPref}"`,
+      );
+    }
   });
 
   it("avoids removed Zotero 10 APIs and dangerous zotero:// protocol handlers in src/", () => {

@@ -1,5 +1,6 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import vm from "node:vm";
 import {
   MisciteApiClient,
   JSON_REQUEST_TIMEOUT_MS,
@@ -7,7 +8,7 @@ import {
   extractHttpErrorBody,
   parseRetryAfterMs,
 } from "../src/modules/miscite-api";
-import { MockZoteroEnv } from "./helpers/zotero-mock";
+import { MockZoteroEnv, makeStrictGeckoXhr } from "./helpers/zotero-mock";
 
 function makeHttpError(
   status: number,
@@ -303,5 +304,177 @@ describe("MisciteApiClient timeouts and retries", () => {
     assert.ok(env.httpCalls[1].url.includes("include_deleted=true"));
     const createBody = JSON.parse(env.httpCalls[2].options?.body as string);
     assert.equal(createBody.zotero_collection_key, "COLKEY01");
+  });
+
+  it("never triggers InvalidStateError on Gecko XHR responseText getter for responseType json or arraybuffer", async () => {
+    // 1. responseType: "json" with object body (e.g. 409 Conflict from createItem/updateItem)
+    const jsonXhr = makeStrictGeckoXhr({
+      status: 409,
+      responseType: "json",
+      response: {
+        detail: "Already linked",
+        conflicting_item_id: 9413,
+        existing_zotero_item_key: "WINKEY01",
+      },
+    });
+    assert.throws(() => jsonXhr.responseText, /InvalidStateError|responseText/);
+    assert.deepEqual(extractHttpErrorBody({ status: 409, xmlhttp: jsonXhr }), {
+      detail: "Already linked",
+      conflicting_item_id: 9413,
+      existing_zotero_item_key: "WINKEY01",
+    });
+
+    // 2. responseType: "json" with null/empty response (e.g. 502 HTML gateway error)
+    const emptyJsonXhr = makeStrictGeckoXhr({
+      status: 502,
+      responseType: "json",
+      response: null,
+    });
+    assert.equal(
+      extractHttpErrorBody({ status: 502, xmlhttp: emptyJsonXhr }),
+      null,
+    );
+
+    // 3. responseType: "arraybuffer" with JSON error bytes (e.g. downloadFile 404/410)
+    const abErrorBytes = new TextEncoder().encode(
+      JSON.stringify({ detail: "File not found", code: "file_missing" }),
+    );
+    const abJsonXhr = makeStrictGeckoXhr({
+      status: 404,
+      responseType: "arraybuffer",
+      response: abErrorBytes.buffer,
+    });
+    assert.throws(
+      () => abJsonXhr.responseText,
+      /InvalidStateError|responseText/,
+    );
+    assert.deepEqual(
+      extractHttpErrorBody({ status: 404, xmlhttp: abJsonXhr }),
+      {
+        detail: "File not found",
+        code: "file_missing",
+      },
+    );
+
+    // 4. responseType: "arraybuffer" with non-JSON binary/HTML body returns null (never raw ArrayBuffer!)
+    const abHtmlBytes = new TextEncoder().encode(
+      "<html>502 Bad Gateway</html>",
+    );
+    const abHtmlXhr = makeStrictGeckoXhr({
+      status: 502,
+      responseType: "arraybuffer",
+      response: abHtmlBytes.buffer,
+    });
+    assert.equal(
+      extractHttpErrorBody({ status: 502, xmlhttp: abHtmlXhr }),
+      null,
+    );
+
+    // 5. responseType: "text" / "" safely reads responseText when response is empty
+    const textXhr = makeStrictGeckoXhr({
+      status: 409,
+      responseType: "text",
+      response: "",
+      responseText: '{"existing_zotero_item_key":"TXTKEY99"}',
+    });
+    assert.deepEqual(extractHttpErrorBody({ status: 409, xmlhttp: textXhr }), {
+      existing_zotero_item_key: "TXTKEY99",
+    });
+
+    // 6. downloadFile 2xx and 404 with strict Gecko XHR
+    const pdfPayload = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 55]);
+    env.httpHandler = async (_method, url, opts) => {
+      assert.equal(opts?.responseType, "arraybuffer");
+      if (url.endsWith("/files/404/download")) {
+        const err = new Error("HTTP 404") as Error & {
+          status: number;
+          xmlhttp: unknown;
+        };
+        err.status = 404;
+        err.xmlhttp = abJsonXhr;
+        throw err;
+      }
+      return makeStrictGeckoXhr({
+        status: 200,
+        responseType: "arraybuffer",
+        response: pdfPayload.buffer,
+      });
+    };
+    const api = new MisciteApiClient({ sleep: async () => {} });
+    const downloaded = await api.downloadFile(200);
+    assert.deepEqual(downloaded, pdfPayload);
+    await assert.rejects(async () => {
+      try {
+        await api.downloadFile(404);
+      } catch (err) {
+        assert.deepEqual(extractHttpErrorBody(err), {
+          detail: "File not found",
+          code: "file_missing",
+        });
+        throw err;
+      }
+    }, /HTTP 404/);
+
+    // 7. Cross-realm ArrayBuffer & Blob (mirrors Zotero chrome XHR vs plugin sandbox compartment!)
+    const crossRealmBytes = new TextEncoder().encode(
+      JSON.stringify({ detail: "Cross-realm error", code: "xrealm" }),
+    );
+    const crossRealmBuf = vm.runInNewContext(
+      `new Uint8Array(${JSON.stringify(Array.from(crossRealmBytes))}).buffer`,
+    ) as ArrayBuffer;
+    assert.equal(crossRealmBuf instanceof ArrayBuffer, false);
+    const crossRealmXhr = makeStrictGeckoXhr({
+      status: 404,
+      responseType: "arraybuffer",
+      response: crossRealmBuf,
+    });
+    assert.deepEqual(
+      extractHttpErrorBody({ status: 404, xmlhttp: crossRealmXhr }),
+      { detail: "Cross-realm error", code: "xrealm" },
+    );
+
+    const crossRealmNonJsonBuf = vm.runInNewContext(
+      `new Uint8Array(${JSON.stringify(Array.from(new TextEncoder().encode("not json")))}).buffer`,
+    ) as ArrayBuffer;
+    assert.equal(crossRealmNonJsonBuf instanceof ArrayBuffer, false);
+    assert.equal(
+      extractHttpErrorBody({
+        status: 500,
+        xmlhttp: makeStrictGeckoXhr({
+          status: 500,
+          responseType: "arraybuffer",
+          response: crossRealmNonJsonBuf,
+        }),
+      }),
+      null,
+    );
+
+    // Cross-realm Blob-tagged object returns null (never treated as JSON object!)
+    const crossRealmBlob = { [Symbol.toStringTag]: "Blob" };
+    assert.equal(
+      extractHttpErrorBody({
+        status: 500,
+        xmlhttp: makeStrictGeckoXhr({
+          status: 500,
+          responseType: "blob",
+          response: crossRealmBlob,
+        }),
+      }),
+      null,
+    );
+
+    // downloadFile handles cross-realm ArrayBuffer cleanly
+    const crossRealmPdfBuf = vm.runInNewContext(
+      `new Uint8Array([37, 80, 68, 70]).buffer`,
+    ) as ArrayBuffer;
+    assert.equal(crossRealmPdfBuf instanceof ArrayBuffer, false);
+    env.httpHandler = async () =>
+      makeStrictGeckoXhr({
+        status: 200,
+        responseType: "arraybuffer",
+        response: crossRealmPdfBuf,
+      });
+    const xrealmDl = await api.downloadFile(201);
+    assert.deepEqual(Array.from(xrealmDl), [37, 80, 68, 70]);
   });
 });

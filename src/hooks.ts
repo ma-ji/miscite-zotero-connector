@@ -3,7 +3,9 @@ import type { CancellableTimer } from "./addon";
 import { extractHttpStatus } from "./modules/miscite-api";
 import { SyncEngine } from "./modules/sync-engine";
 import {
+  flushSyncState,
   handleDeleteNotification,
+  initSyncState,
   setLastSyncStatus,
 } from "./modules/sync-state";
 import { getPref, setPref } from "./utils/prefs";
@@ -106,6 +108,11 @@ async function onStartup() {
 
   initLocale();
 
+  // Initialize external JSON sync-state file in the Zotero profile directory
+  // (performing one-time migration from legacy Zotero.Prefs if needed) before
+  // registering Notifier observers or starting auto-sync timers.
+  await initSyncState();
+
   // Register preferences pane in Zotero Settings
   await Zotero.PreferencePanes.register({
     pluginID: config.addonID,
@@ -202,7 +209,15 @@ async function onMainWindowUnload(_win: Window): Promise<void> {
   }
 }
 
-function onShutdown(): void {
+async function onFlushState(): Promise<void> {
+  try {
+    await flushSyncState();
+  } catch (err) {
+    ztoolkit.log(`Failed flushing sync state on shutdown: ${err}`);
+  }
+}
+
+async function onShutdown(): Promise<void> {
   ztoolkit.unregisterAll();
   syncStateListeners.clear();
 
@@ -221,6 +236,8 @@ function onShutdown(): void {
 
   cancelTimer(addon.data.syncTimer, true);
   addon.data.syncTimer = null;
+
+  await onFlushState();
 
   syncEngine = null;
   addon.data.alive = false;
@@ -300,7 +317,9 @@ async function _resetAndSync(): Promise<void> {
   ztoolkit.log(
     "Starting safe Full Re-sync (preserving keymaps, 3-way snapshots & pending local deletes)...",
   );
+  await flushSyncState();
   await _triggerSync({ forceNotify: true, fullResync: true });
+  await flushSyncState();
 }
 
 export function showToast(text: string, closeMs: number): boolean {
@@ -453,6 +472,7 @@ async function _triggerSync(
 export default {
   onStartup,
   onShutdown,
+  onFlushState,
   onMainWindowLoad,
   onMainWindowUnload,
   onPrefsEvent,

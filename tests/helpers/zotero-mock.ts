@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { basename, join as pathJoin } from "node:path";
+import { basename, join as pathJoin, win32 as win32Path } from "node:path";
+import { resetSyncStateStore } from "../../src/modules/sync-state";
 
 const PREFS_PREFIX = "extensions.miscite-connector";
 
@@ -378,13 +379,23 @@ export class MockZoteroEnv {
   private _idCounter = 100;
   private _inTransaction = false;
   transactionCount = 0;
+  profileDir = "/tmp/zotero-profile";
   prefs = new Map<string, unknown>();
   prefGetCounts = new Map<string, number>();
+  prefSetCalls: Array<{ key: string; value: unknown; bytes: number }> = [];
+  prefClearCalls: string[] = [];
+  largePrefWrites: Array<{ key: string; bytes: number }> = [];
   items = new Map<number, MockZoteroItem>();
   collections = new Map<number, MockZoteroCollection>();
   files = new Map<string, Uint8Array>();
   fileSizes = new Map<string, number>();
   fileReadCounts = new Map<string, number>();
+  utf8WriteCalls: Array<{ path: string; tmpPath?: string; bytes: number }> = [];
+  activeUtf8Writes = 0;
+  maxConcurrentUtf8Writes = 0;
+  utf8ReadDelayMs = 0;
+  utf8WriteDelayMs = 0;
+  utf8WriteError: Error | null = null;
   bumpDateModifiedOnSave = false;
   zoteroSyncUserID = 0;
   zoteroSyncUsername = "";
@@ -412,26 +423,8 @@ export class MockZoteroEnv {
   constructor() {
     this.setPref("apiToken", "test-token");
     this.setPref("autoSyncEnabled", true);
-    this.setPref("lastSyncTime", "");
-    this.setPref("pushWatermark", "");
+    this.setPref("autoSyncInterval", 15);
     this.setPref("rootCollectionId", 0);
-    this.setPref("itemKeyMap", "{}");
-    this.setPref("collectionKeyMap", "{}");
-    this.setPref("collectionMetaMap", "{}");
-    this.setPref("itemSyncSnapshot", "{}");
-    this.setPref("collectionSyncSnapshot", "{}");
-    this.setPref("pendingZoteroKeys", "{}");
-    this.setPref("pendingZoteroColKeys", "{}");
-    this.setPref("deferredConflictKeys", "{}");
-    this.setPref("restoredItemKeys", "[]");
-    this.setPref("fileKeyMap", "{}");
-    this.setPref("noteKeyMap", "{}");
-    this.setPref("deleteQueue", "[]");
-    this.setPref("retryPullIds", "[]");
-    this.setPref("retryPushKeys", "[]");
-    this.setPref("dirtyCollectionItemKeys", "[]");
-    this.setPref("dirtyCollectionItemTimes", "{}");
-    this.setPref("skippedFileHashes", "{}");
     this.setPref("lastSyncStatus", "");
     this.setPref("showSyncNotifications", false);
   }
@@ -526,6 +519,7 @@ export class MockZoteroEnv {
 }
 
 function installMockGlobals(env: MockZoteroEnv): void {
+  resetSyncStateStore();
   class BoundItem extends MockZoteroItem {
     constructor(itemType?: string) {
       super(env, {
@@ -645,11 +639,26 @@ function installMockGlobals(env: MockZoteroEnv): void {
         return env.prefs.get(key);
       },
       set(key: string, value: unknown): void {
+        const bytes =
+          typeof value === "string" ? Buffer.byteLength(value, "utf8") : 0;
+        env.prefSetCalls.push({ key, value, bytes });
+        if (bytes > 4096) {
+          env.largePrefWrites.push({ key, bytes });
+        }
         env.prefs.set(key, value);
       },
       clear(key: string): void {
+        env.prefClearCalls.push(key);
         env.prefs.delete(key);
       },
+    },
+    Profile: {
+      get dir(): string {
+        return env.profileDir;
+      },
+    },
+    getProfileDirectory(): { path: string } {
+      return { path: env.profileDir };
     },
     Item: BoundItem,
     Collection: BoundCollection,
@@ -828,6 +837,9 @@ function installMockGlobals(env: MockZoteroEnv): void {
   };
 
   const IOUtilsMock = {
+    async exists(path: string): Promise<boolean> {
+      return env.files.has(path);
+    },
     async stat(path: string): Promise<{ size: number }> {
       if (env.fileSizes.has(path)) {
         return { size: env.fileSizes.get(path)! };
@@ -842,8 +854,53 @@ function installMockGlobals(env: MockZoteroEnv): void {
       if (!data) throw new Error(`ENOENT: ${path}`);
       return data;
     },
+    async readUTF8(path: string): Promise<string> {
+      if (env.utf8ReadDelayMs > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, env.utf8ReadDelayMs),
+        );
+      }
+      const data = await IOUtilsMock.read(path);
+      return new TextDecoder("utf-8").decode(data);
+    },
     async write(path: string, data: Uint8Array): Promise<void> {
       env.files.set(path, data);
+    },
+    async writeUTF8(
+      path: string,
+      content: string,
+      options?: { tmpPath?: string },
+    ): Promise<number> {
+      env.activeUtf8Writes++;
+      if (env.activeUtf8Writes > env.maxConcurrentUtf8Writes) {
+        env.maxConcurrentUtf8Writes = env.activeUtf8Writes;
+      }
+      try {
+        if (env.utf8WriteDelayMs > 0) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, env.utf8WriteDelayMs),
+          );
+        }
+        if (env.utf8WriteError) {
+          throw env.utf8WriteError;
+        }
+        const bytes = new TextEncoder().encode(content);
+        env.files.set(path, bytes);
+        env.utf8WriteCalls.push({
+          path,
+          tmpPath: options?.tmpPath,
+          bytes: bytes.byteLength,
+        });
+        return bytes.byteLength;
+      } finally {
+        env.activeUtf8Writes--;
+      }
+    },
+    async move(sourcePath: string, destPath: string): Promise<void> {
+      const data = env.files.get(sourcePath);
+      if (!data) throw new Error(`ENOENT: ${sourcePath}`);
+      env.files.set(destPath, data);
+      env.files.delete(sourcePath);
     },
     async remove(path: string): Promise<void> {
       env.files.delete(path);
@@ -851,10 +908,18 @@ function installMockGlobals(env: MockZoteroEnv): void {
   };
 
   const PathUtilsMock = {
+    get profileDir(): string {
+      return env.profileDir;
+    },
     filename(path: string): string {
-      return basename(path);
+      return /^[A-Za-z]:[\\/]/.test(path)
+        ? win32Path.basename(path)
+        : basename(path);
     },
     join(...parts: string[]): string {
+      if (parts.length > 0 && /^[A-Za-z]:[\\/]/.test(parts[0])) {
+        return win32Path.join(...parts);
+      }
       return pathJoin(...parts);
     },
   };
@@ -872,4 +937,46 @@ function installMockGlobals(env: MockZoteroEnv): void {
 
 export function sha256Of(content: string | Uint8Array): string {
   return createHash("sha256").update(content).digest("hex");
+}
+
+/**
+ * Create a realistic Gecko/Zotero 10 XMLHttpRequest mock whose `.responseText`
+ * getter throws `InvalidStateError` whenever `responseType` is not `""` or
+ * `"text"` (e.g. `"json"` or `"arraybuffer"`).
+ */
+export function makeStrictGeckoXhr(opts: {
+  status: number;
+  responseType: XMLHttpRequestResponseType;
+  response?: unknown;
+  responseText?: string;
+  headers?: Record<string, string>;
+}): {
+  status: number;
+  responseType: XMLHttpRequestResponseType;
+  response: unknown;
+  readonly responseText: string;
+  getResponseHeader: (name: string) => string | null;
+} {
+  const hdrs = opts.headers ?? {};
+  return {
+    status: opts.status,
+    responseType: opts.responseType,
+    response: opts.response,
+    get responseText(): string {
+      if (opts.responseType !== "" && opts.responseType !== "text") {
+        throw new DOMException(
+          "XMLHttpRequest.responseText getter: responseText is only available if responseType is '' or 'text'.",
+          "InvalidStateError",
+        );
+      }
+      return opts.responseText ?? "";
+    },
+    getResponseHeader(name: string): string | null {
+      const target = name.toLowerCase();
+      for (const [k, v] of Object.entries(hdrs)) {
+        if (k.toLowerCase() === target) return v;
+      }
+      return null;
+    },
+  };
 }

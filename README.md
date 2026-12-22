@@ -55,6 +55,8 @@ All synced items are organized inside subcollections under the **"miscite.review
 
 When the same item changes on both sides, 3-way snapshot diffing preserves independent changes (e.g. a server abstract backfill alongside a local folder move) and uses the newer UTC timestamp only on true concurrent edits to the same facet. Explicit clearing of previously populated fields (`doi`, `source_display_name`, `publication_year`, `abstract`, `authors`, `notes`) mirrors cleanly in both directions without letting sparse newly-linked items overwrite OpenAlex-enriched metadata. Server-sourced OpenAlex ID and citation metrics are refreshed in the Extra field.
 
+Sync keymaps, 3-way snapshots, and retry/delete queues are stored atomically in `miscite-connector-state.json` inside your Zotero profile directory (automatically migrated from legacy preferences on first run) to keep Zotero `prefs.js` small and fast.
+
 ### Item type mapping
 
 | miscite / OpenAlex type                                         | Zotero type      |

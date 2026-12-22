@@ -1,6 +1,35 @@
-import { getPref, setPref } from "../utils/prefs";
+import { config } from "../../package.json";
+import { clearPref, getPref, setPref } from "../utils/prefs";
+import { log } from "./utils";
 
 export { getPref, setPref };
+
+export const SYNC_STATE_FILENAME = "miscite-connector-state.json";
+
+export const LEGACY_SYNC_STATE_PREF_KEYS = [
+  "lastSyncTime",
+  "pushWatermark",
+  "itemKeyMap",
+  "collectionKeyMap",
+  "collectionMetaMap",
+  "fileKeyMap",
+  "noteKeyMap",
+  "itemSyncSnapshot",
+  "collectionSyncSnapshot",
+  "pendingZoteroKeys",
+  "pendingZoteroColKeys",
+  "deferredConflictKeys",
+  "restoredItemKeys",
+  "deleteQueue",
+  "retryPullIds",
+  "retryPushKeys",
+  "dirtyCollectionItemKeys",
+  "dirtyCollectionItemTimes",
+  "skippedFileHashes",
+] as const;
+
+export type LegacySyncStatePrefKey =
+  (typeof LEGACY_SYNC_STATE_PREF_KEYS)[number];
 
 export interface KeyMap {
   [key: string]: string | number;
@@ -78,7 +107,39 @@ export interface LastSyncStatus {
   message?: string;
 }
 
+export interface DeleteQueueEntry {
+  type: string;
+  id: string;
+  ts: number;
+}
+
+export interface SyncStateFileData {
+  version: 1;
+  lastSyncTime: string;
+  pushWatermark: string;
+  itemKeyMap: KeyMap;
+  collectionKeyMap: KeyMap;
+  collectionMetaMap: CollectionMetaMap;
+  fileKeyMap: FileKeyMap;
+  noteKeyMap: Record<string, string>;
+  itemSyncSnapshot: ItemSyncSnapshotMap;
+  collectionSyncSnapshot: CollectionSyncSnapshotMap;
+  pendingZoteroKeys: Record<string, string>;
+  pendingZoteroColKeys: Record<string, string>;
+  deferredConflictKeys: DeferredConflictMap;
+  restoredItemKeys: string[];
+  deleteQueue: DeleteQueueEntry[];
+  retryPullIds: number[];
+  retryPushKeys: string[];
+  dirtyCollectionItemKeys: string[];
+  dirtyCollectionItemTimes: Record<string, number>;
+  skippedFileHashes: Record<string, string>;
+}
+
 type KeyMapPref = "itemKeyMap" | "collectionKeyMap" | "fileKeyMap";
+type SyncStateField = Exclude<keyof SyncStateFileData, "version">;
+
+const PREFS_PREFIX = config.prefsPrefix;
 
 /**
  * Normalize a Zotero item/collection key to canonical trimmed uppercase form.
@@ -110,36 +171,907 @@ export function clearCollectionIdKeyCache(): void {
   _collectionIdToKeyCache.clear();
 }
 
-export function getKeyMap(key: KeyMapPref): KeyMap {
-  const raw = getPref(key);
+// ── External JSON State Store (Profile Directory) ────────────────────
+
+let _state: SyncStateFileData | null = null;
+let _initialized = false;
+let _initPromise: Promise<void> | null = null;
+let _stateFilePath: string | null = null;
+let _dirty = false;
+let _writeScheduled = false;
+let _writeInFlight: Promise<void> | null = null;
+let _generation = 0;
+let _lastFieldJson: Partial<Record<SyncStateField, string>> = {};
+const _preInitTouchedFields = new Set<SyncStateField>();
+
+function createEmptySyncState(): SyncStateFileData {
+  return {
+    version: 1,
+    lastSyncTime: "",
+    pushWatermark: "",
+    itemKeyMap: {},
+    collectionKeyMap: {},
+    collectionMetaMap: {},
+    fileKeyMap: {},
+    noteKeyMap: {},
+    itemSyncSnapshot: {},
+    collectionSyncSnapshot: {},
+    pendingZoteroKeys: {},
+    pendingZoteroColKeys: {},
+    deferredConflictKeys: {},
+    restoredItemKeys: [],
+    deleteQueue: [],
+    retryPullIds: [],
+    retryPushKeys: [],
+    dirtyCollectionItemKeys: [],
+    dirtyCollectionItemTimes: {},
+    skippedFileHashes: {},
+  };
+}
+
+/**
+ * Resolve the per-profile, per-machine Zotero profile directory across
+ * Zotero 7–10 (preferring Gecko's `PathUtils.profileDir`, with defensive
+ * fallbacks to `Zotero.Profile.dir` and `Zotero.getProfileDirectory().path`).
+ */
+function resolveProfileDir(): string | null {
   try {
-    const parsed = JSON.parse(raw || "{}");
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed
-      : {};
+    if (
+      typeof PathUtils !== "undefined" &&
+      typeof PathUtils.profileDir === "string" &&
+      PathUtils.profileDir.trim()
+    ) {
+      return PathUtils.profileDir;
+    }
   } catch {
+    // Fall through
+  }
+  try {
+    if (typeof Zotero !== "undefined") {
+      const z = Zotero as unknown as {
+        Profile?: { dir?: unknown };
+        getProfileDirectory?: () => { path?: unknown } | null;
+      };
+      if (typeof z.Profile?.dir === "string" && z.Profile.dir.trim()) {
+        return z.Profile.dir;
+      }
+      const nsDir = z.getProfileDirectory?.();
+      if (typeof nsDir?.path === "string" && nsDir.path.trim()) {
+        return nsDir.path;
+      }
+    }
+  } catch {
+    // Fall through
+  }
+  return null;
+}
+
+/**
+ * Compute the platform-native path to `miscite-connector-state.json` inside
+ * the Zotero profile directory via `PathUtils.join` (safe on Windows 11,
+ * macOS, and Linux — never hardcodes `/`).
+ */
+export function getSyncStateFilePath(): string | null {
+  const profileDir = resolveProfileDir();
+  if (!profileDir || typeof PathUtils === "undefined") return null;
+  try {
+    return PathUtils.join(profileDir, SYNC_STATE_FILENAME);
+  } catch {
+    return null;
+  }
+}
+
+// ── Normalizers & Clones ─────────────────────────────────────────────
+
+function parseRawJson(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeKeyMapValue(raw: unknown): KeyMap {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {};
   }
+  const out: KeyMap = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === "string" || typeof v === "number") {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function normalizeFileKeyMapValue(raw: unknown): FileKeyMap {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: FileKeyMap = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === "string") {
+      if (v) out[k] = v;
+    } else if (v && typeof v === "object" && !Array.isArray(v)) {
+      const rec = v as Partial<FileKeyMapRecord>;
+      if (typeof rec.key === "string" && rec.key) {
+        const extra = Array.isArray(rec.extraKeys)
+          ? Array.from(
+              new Set(
+                rec.extraKeys.filter(
+                  (ek): ek is string =>
+                    typeof ek === "string" && ek.length > 0 && ek !== rec.key,
+                ),
+              ),
+            )
+          : [];
+        const sha =
+          typeof rec.sha256 === "string" && rec.sha256.length > 0
+            ? rec.sha256
+            : null;
+        out[k] =
+          extra.length > 0
+            ? { key: rec.key, sha256: sha, extraKeys: extra }
+            : { key: rec.key, sha256: sha };
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeNoteKeyMapValue(raw: unknown): Record<string, string> {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === "string" && v.length > 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function normalizeCollectionMetaMapValue(raw: unknown): CollectionMetaMap {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: CollectionMetaMap = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const entry = v as Partial<CollectionMeta>;
+    out[k] = {
+      is_system: Boolean(entry.is_system),
+      is_membership_locked: Boolean(entry.is_membership_locked),
+      is_default: Boolean(entry.is_default),
+      name: typeof entry.name === "string" ? entry.name : "",
+    };
+  }
+  return out;
+}
+
+function normalizeItemSyncSnapshotValue(raw: unknown): ItemSyncSnapshotMap {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: ItemSyncSnapshotMap = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const entry = v as Partial<ItemSyncSnapshotEntry>;
+    const inSubtree = Boolean(entry.inMisciteSubtree ?? entry.inRoot);
+    out[k] = {
+      serverUpdatedAt:
+        typeof entry.serverUpdatedAt === "string" ? entry.serverUpdatedAt : "",
+      serverCollectionsUpdatedAt:
+        typeof entry.serverCollectionsUpdatedAt === "string"
+          ? entry.serverCollectionsUpdatedAt
+          : "",
+      collectionIds: Array.isArray(entry.collectionIds)
+        ? entry.collectionIds.filter(
+            (id): id is number =>
+              typeof id === "number" && Number.isInteger(id) && id > 0,
+          )
+        : [],
+      localModifiedMs:
+        typeof entry.localModifiedMs === "number" &&
+        Number.isFinite(entry.localModifiedMs)
+          ? entry.localModifiedMs
+          : 0,
+      populatedFields: Array.isArray(entry.populatedFields)
+        ? entry.populatedFields.filter(
+            (f): f is string => typeof f === "string" && f.length > 0,
+          )
+        : [],
+      inRoot: inSubtree,
+      inMisciteSubtree: inSubtree,
+      isOwnPublication: Boolean(entry.isOwnPublication),
+    };
+  }
+  return out;
+}
+
+function normalizeCollectionSyncSnapshotValue(
+  raw: unknown,
+): CollectionSyncSnapshotMap {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: CollectionSyncSnapshotMap = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const entry = v as Partial<CollectionSyncSnapshotEntry>;
+    if (typeof entry.path === "string") {
+      out[k] = {
+        path: entry.path,
+        serverUpdatedAt:
+          typeof entry.serverUpdatedAt === "string"
+            ? entry.serverUpdatedAt
+            : "",
+      };
+    }
+  }
+  return out;
+}
+
+function normalizeNormalizedKeyRecord(raw: unknown): Record<string, string> {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === "string") {
+      const norm = normalizeZoteroKey(v);
+      if (norm) out[k] = norm;
+    }
+  }
+  return out;
+}
+
+function normalizeDeferredConflictMapValue(raw: unknown): DeferredConflictMap {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: DeferredConflictMap = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    const normKey = normalizeZoteroKey(k);
+    if (!normKey || !v || typeof v !== "object" || Array.isArray(v)) continue;
+    const rec = v as Partial<DeferredConflictEntry>;
+    const mapKey =
+      typeof rec.mapKey === "string" && rec.mapKey.startsWith("m")
+        ? rec.mapKey
+        : "";
+    const winnerKey = normalizeZoteroKey(rec.winnerKey);
+    if (mapKey && winnerKey) {
+      out[normKey] = { mapKey, winnerKey };
+    }
+  }
+  return out;
+}
+
+function normalizeRestoredItemKeysValue(raw: unknown): string[] {
+  const parsed = parseRawJson(raw);
+  if (!Array.isArray(parsed)) return [];
+  return Array.from(
+    new Set(
+      parsed
+        .map((k) => (typeof k === "string" ? normalizeZoteroKey(k) : ""))
+        .filter(Boolean),
+    ),
+  );
+}
+
+function normalizeDeleteQueueValue(raw: unknown): DeleteQueueEntry[] {
+  const parsed = parseRawJson(raw);
+  if (!Array.isArray(parsed)) return [];
+  const out: DeleteQueueEntry[] = [];
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const e = entry as Partial<DeleteQueueEntry>;
+    if (typeof e.type === "string" && typeof e.id === "string" && e.id) {
+      out.push({
+        type: e.type,
+        id: e.id,
+        ts: typeof e.ts === "number" && Number.isFinite(e.ts) ? e.ts : 0,
+      });
+    }
+  }
+  return out;
+}
+
+function normalizeRetryPullIdsValue(raw: unknown): number[] {
+  const parsed = parseRawJson(raw);
+  if (!Array.isArray(parsed)) return [];
+  return Array.from(
+    new Set(
+      parsed.filter(
+        (id): id is number =>
+          typeof id === "number" && Number.isInteger(id) && id > 0,
+      ),
+    ),
+  );
+}
+
+function normalizeStringListValue(raw: unknown): string[] {
+  const parsed = parseRawJson(raw);
+  if (!Array.isArray(parsed)) return [];
+  return Array.from(
+    new Set(
+      parsed.filter(
+        (key): key is string => typeof key === "string" && key.length > 0,
+      ),
+    ),
+  );
+}
+
+function normalizeDirtyTimesValue(raw: unknown): Record<string, number> {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function normalizeSkippedFileHashesValue(raw: unknown): Record<string, string> {
+  const parsed = parseRawJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === "string" && v.length > 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function normalizeSyncStateFileData(
+  raw: Record<string, unknown>,
+): SyncStateFileData {
+  return {
+    version: 1,
+    lastSyncTime: typeof raw.lastSyncTime === "string" ? raw.lastSyncTime : "",
+    pushWatermark:
+      typeof raw.pushWatermark === "string" ? raw.pushWatermark : "",
+    itemKeyMap: normalizeKeyMapValue(raw.itemKeyMap),
+    collectionKeyMap: normalizeKeyMapValue(raw.collectionKeyMap),
+    collectionMetaMap: normalizeCollectionMetaMapValue(raw.collectionMetaMap),
+    fileKeyMap: normalizeFileKeyMapValue(raw.fileKeyMap),
+    noteKeyMap: normalizeNoteKeyMapValue(raw.noteKeyMap),
+    itemSyncSnapshot: normalizeItemSyncSnapshotValue(raw.itemSyncSnapshot),
+    collectionSyncSnapshot: normalizeCollectionSyncSnapshotValue(
+      raw.collectionSyncSnapshot,
+    ),
+    pendingZoteroKeys: normalizeNormalizedKeyRecord(raw.pendingZoteroKeys),
+    pendingZoteroColKeys: normalizeNormalizedKeyRecord(
+      raw.pendingZoteroColKeys,
+    ),
+    deferredConflictKeys: normalizeDeferredConflictMapValue(
+      raw.deferredConflictKeys,
+    ),
+    restoredItemKeys: normalizeRestoredItemKeysValue(raw.restoredItemKeys),
+    deleteQueue: normalizeDeleteQueueValue(raw.deleteQueue),
+    retryPullIds: normalizeRetryPullIdsValue(raw.retryPullIds),
+    retryPushKeys: normalizeStringListValue(raw.retryPushKeys),
+    dirtyCollectionItemKeys: normalizeStringListValue(
+      raw.dirtyCollectionItemKeys,
+    ),
+    dirtyCollectionItemTimes: normalizeDirtyTimesValue(
+      raw.dirtyCollectionItemTimes,
+    ),
+    skippedFileHashes: normalizeSkippedFileHashesValue(raw.skippedFileHashes),
+  };
+}
+
+function readRawLegacyPref(key: LegacySyncStatePrefKey): unknown {
+  try {
+    if (typeof Zotero !== "undefined" && Zotero.Prefs?.get) {
+      return Zotero.Prefs.get(`${PREFS_PREFIX}.${key}`, true);
+    }
+  } catch {
+    // Ignore missing/unreadable pref
+  }
+  return undefined;
+}
+
+function readLegacySyncStateFromPrefs(): {
+  state: SyncStateFileData;
+  hasAnyPrefSet: boolean;
+  hasNonEmptyData: boolean;
+} {
+  const rawObj: Record<string, unknown> = {};
+  let hasAnyPrefSet = false;
+  let hasNonEmptyData = false;
+  for (const key of LEGACY_SYNC_STATE_PREF_KEYS) {
+    const val = readRawLegacyPref(key);
+    if (val !== undefined && val !== null) {
+      hasAnyPrefSet = true;
+      rawObj[key] = val;
+      if (
+        typeof val === "string" &&
+        val.length > 0 &&
+        val !== "{}" &&
+        val !== "[]"
+      ) {
+        hasNonEmptyData = true;
+      }
+    }
+  }
+  return {
+    state: normalizeSyncStateFileData(rawObj),
+    hasAnyPrefSet,
+    hasNonEmptyData,
+  };
+}
+
+function clearLegacySyncStatePrefs(): void {
+  for (const key of LEGACY_SYNC_STATE_PREF_KEYS) {
+    if (readRawLegacyPref(key) === undefined) continue;
+    try {
+      clearPref(key);
+    } catch {
+      // Ignore unset or non-clearable legacy pref
+    }
+  }
+}
+
+function rebuildSerializedCache(state: SyncStateFileData): void {
+  _lastFieldJson = {};
+  for (const key of LEGACY_SYNC_STATE_PREF_KEYS) {
+    _lastFieldJson[key] = JSON.stringify(state[key]);
+  }
+}
+
+function mergePreInitMutations(
+  base: SyncStateFileData,
+  preInit: SyncStateFileData,
+  touched: Set<SyncStateField>,
+): SyncStateFileData {
+  if (touched.size === 0) return base;
+  const merged: SyncStateFileData = { ...base };
+  for (const field of touched) {
+    if (field === "deleteQueue") {
+      const seen = new Set(base.deleteQueue.map((e) => `${e.type}:${e.id}`));
+      const combined = [...base.deleteQueue];
+      for (const e of preInit.deleteQueue) {
+        const k = `${e.type}:${e.id}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          combined.push(e);
+        }
+      }
+      merged.deleteQueue = combined;
+    } else if (field === "dirtyCollectionItemKeys") {
+      merged.dirtyCollectionItemKeys = Array.from(
+        new Set([
+          ...base.dirtyCollectionItemKeys,
+          ...preInit.dirtyCollectionItemKeys,
+        ]),
+      );
+    } else if (field === "dirtyCollectionItemTimes") {
+      const combined = { ...base.dirtyCollectionItemTimes };
+      for (const [k, ts] of Object.entries(preInit.dirtyCollectionItemTimes)) {
+        combined[k] = Math.max(combined[k] ?? 0, ts);
+      }
+      merged.dirtyCollectionItemTimes = combined;
+    } else if (field === "restoredItemKeys") {
+      merged.restoredItemKeys = Array.from(
+        new Set([...base.restoredItemKeys, ...preInit.restoredItemKeys]),
+      );
+    } else {
+      (merged as unknown as Record<string, unknown>)[field] = preInit[field];
+    }
+  }
+  return merged;
+}
+
+async function writeStateAtomically(
+  filePath: string,
+  json: string,
+): Promise<void> {
+  if (
+    typeof IOUtils === "undefined" ||
+    typeof IOUtils.writeUTF8 !== "function"
+  ) {
+    return;
+  }
+  await IOUtils.writeUTF8(filePath, json, {
+    tmpPath: `${filePath}.tmp`,
+  });
+}
+
+function drainPersistQueue(gen: number): Promise<void> {
+  if (gen !== _generation) return Promise.resolve();
+  if (_writeInFlight) {
+    return _writeInFlight;
+  }
+  const run = (async () => {
+    while (_dirty && gen === _generation && _state && _stateFilePath) {
+      _dirty = false;
+      const snapshotJson = JSON.stringify(_state);
+      const targetPath = _stateFilePath;
+      try {
+        await writeStateAtomically(targetPath, snapshotJson);
+      } catch (err) {
+        if (gen === _generation) {
+          _dirty = true;
+        }
+        log(`Failed to persist sync state to ${targetPath}: ${err}`);
+        break;
+      }
+    }
+  })();
+  const tracked = run.finally(() => {
+    if (_writeInFlight === tracked) {
+      _writeInFlight = null;
+    }
+  });
+  _writeInFlight = tracked;
+  return tracked;
+}
+
+function schedulePersist(): void {
+  _dirty = true;
+  if (!_initialized || !_stateFilePath) {
+    // Wait for initSyncState() before writing to disk so an early pre-init
+    // write never clobbers the existing state file on disk.
+    return;
+  }
+  if (_writeScheduled) return;
+  _writeScheduled = true;
+  const gen = _generation;
+  Promise.resolve().then(() => {
+    if (gen !== _generation) return;
+    _writeScheduled = false;
+    void drainPersistQueue(gen);
+  });
+}
+
+function ensureStateSync(): SyncStateFileData {
+  if (!_state) {
+    // Synchronous fallback before initSyncState(): read any legacy prefs in
+    // memory WITHOUT clearing prefs (initSyncState handles disk load / atomic
+    // migration + pref cleanup).
+    _state = readLegacySyncStateFromPrefs().state;
+    rebuildSerializedCache(_state);
+  }
+  return _state;
+}
+
+function updateStateField<K extends SyncStateField>(
+  field: K,
+  value: SyncStateFileData[K],
+): void {
+  const state = ensureStateSync();
+  const nextJson = JSON.stringify(value);
+  if (!_initialized) {
+    _preInitTouchedFields.add(field);
+  }
+  if (_lastFieldJson[field] === nextJson) {
+    return;
+  }
+  state[field] = value;
+  _lastFieldJson[field] = nextJson;
+  schedulePersist();
+}
+
+/**
+ * Initialize the external JSON sync-state store from the Zotero profile
+ * directory (`miscite-connector-state.json`). Performs a safe one-time
+ * migration from legacy `Zotero.Prefs` entries on first run and clears legacy
+ * prefs ONLY after the atomic file write succeeds. Safe to call repeatedly
+ * (single-flight idempotent).
+ */
+export async function initSyncState(): Promise<void> {
+  if (_initialized) return;
+  if (_initPromise) {
+    return _initPromise;
+  }
+
+  const gen = _generation;
+  const task = (async () => {
+    const filePath = getSyncStateFilePath();
+    if (gen !== _generation) return;
+    _stateFilePath = filePath;
+
+    const canUseDisk =
+      Boolean(filePath) &&
+      typeof IOUtils !== "undefined" &&
+      typeof IOUtils.exists === "function" &&
+      typeof IOUtils.readUTF8 === "function" &&
+      typeof IOUtils.writeUTF8 === "function";
+
+    // Helper: read live pre-/mid-init mutations AFTER async disk reads finish
+    // so no synchronous mutation arriving while suspended on I/O is ever lost.
+    const mergeLivePendingMutations = (
+      base: SyncStateFileData,
+    ): { state: SyncStateFileData; hadPending: boolean } => {
+      if (_state && _preInitTouchedFields.size > 0) {
+        const merged = mergePreInitMutations(
+          base,
+          _state,
+          _preInitTouchedFields,
+        );
+        return { state: merged, hadPending: true };
+      }
+      return { state: base, hadPending: false };
+    };
+
+    // Helper: commit initial state while keeping `_initialized = false` across
+    // the initial atomic write so `schedulePersist()` CANNOT race on
+    // `${filePath}.tmp`; any mutation arriving during `writeStateAtomically`
+    // mutates live `_state` + `_preInitTouchedFields` and is flushed right after.
+    const commitAndWriteInitialState = async (
+      targetPath: string,
+      baseState: SyncStateFileData,
+      onWriteSucceeded?: () => void,
+      onWriteFailed?: (err: unknown) => void,
+    ): Promise<void> => {
+      const { state: initialState } = mergeLivePendingMutations(baseState);
+      if (gen !== _generation) return;
+      _state = initialState;
+      rebuildSerializedCache(initialState);
+      _preInitTouchedFields.clear();
+
+      const snapshotJson = JSON.stringify(initialState);
+      let writeOk = false;
+      try {
+        await writeStateAtomically(targetPath, snapshotJson);
+        writeOk = true;
+      } catch (err) {
+        onWriteFailed?.(err);
+      }
+
+      if (gen !== _generation) return;
+      const hadMidWriteMutations = _preInitTouchedFields.size > 0;
+      _preInitTouchedFields.clear();
+      _initialized = true;
+
+      if (writeOk) {
+        onWriteSucceeded?.();
+        if (hadMidWriteMutations) {
+          _dirty = true;
+          await drainPersistQueue(gen);
+        } else {
+          _dirty = false;
+        }
+      } else {
+        _dirty = true;
+      }
+    };
+
+    if (canUseDisk && filePath) {
+      let fileExists = false;
+      try {
+        fileExists = await IOUtils.exists(filePath);
+      } catch (err) {
+        log(`Failed checking sync state file existence (${filePath}): ${err}`);
+      }
+
+      if (gen !== _generation) return;
+
+      if (fileExists) {
+        try {
+          const raw = await IOUtils.readUTF8(filePath);
+          const parsed: unknown = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("Sync state JSON root is not an object");
+          }
+          const diskState = normalizeSyncStateFileData(
+            parsed as Record<string, unknown>,
+          );
+          if (gen !== _generation) return;
+          const { state: loaded, hadPending } =
+            mergeLivePendingMutations(diskState);
+          _state = loaded;
+          rebuildSerializedCache(loaded);
+          _preInitTouchedFields.clear();
+          _initialized = true;
+          // Clear any leftover legacy prefs from an interrupted prior migration
+          clearLegacySyncStatePrefs();
+          if (hadPending) {
+            _dirty = true;
+            await drainPersistQueue(gen);
+          } else {
+            _dirty = false;
+          }
+          return;
+        } catch (err) {
+          log(
+            `Sync state file ${filePath} is corrupted or unreadable (${err});` +
+              ` backing up and resetting safely`,
+          );
+          if (typeof IOUtils.move === "function") {
+            const backupPath = `${filePath}.corrupt-${Date.now()}`;
+            try {
+              await IOUtils.move(filePath, backupPath);
+              log(`Backed up corrupt sync state file to ${backupPath}`);
+            } catch (moveErr) {
+              log(`Failed backing up corrupt sync state file: ${moveErr}`);
+            }
+          }
+          if (gen !== _generation) return;
+          const legacy = readLegacySyncStateFromPrefs();
+          const baseRecovered = legacy.hasNonEmptyData
+            ? legacy.state
+            : createEmptySyncState();
+          await commitAndWriteInitialState(
+            filePath,
+            baseRecovered,
+            () => {
+              if (legacy.hasAnyPrefSet) {
+                clearLegacySyncStatePrefs();
+              }
+            },
+            (writeErr) => {
+              log(`Failed writing recovered sync state file: ${writeErr}`);
+            },
+          );
+          return;
+        }
+      }
+
+      // State file does not exist yet: one-time migration from legacy Zotero.Prefs
+      const legacy = readLegacySyncStateFromPrefs();
+      await commitAndWriteInitialState(
+        filePath,
+        legacy.state,
+        () => {
+          if (legacy.hasAnyPrefSet) {
+            clearLegacySyncStatePrefs();
+            if (legacy.hasNonEmptyData) {
+              log(
+                `Migrated sync state from Zotero.Prefs to ${filePath}` +
+                  ` and cleared legacy prefs`,
+              );
+            }
+          }
+        },
+        (err) => {
+          // Keep legacy prefs intact so no data is ever lost if disk write fails!
+          log(
+            `Failed migrating sync state to ${filePath}` +
+              ` (legacy Zotero.Prefs preserved): ${err}`,
+          );
+        },
+      );
+      return;
+    }
+
+    // No profile dir / IOUtils available (e.g. stripped test environment)
+    const legacy = readLegacySyncStateFromPrefs();
+    if (gen !== _generation) return;
+    const { state: loaded } = mergeLivePendingMutations(legacy.state);
+    _state = loaded;
+    rebuildSerializedCache(loaded);
+    _preInitTouchedFields.clear();
+    _initialized = true;
+  })();
+
+  const tracked = task.finally(() => {
+    if (_initPromise === tracked) {
+      _initPromise = null;
+    }
+  });
+  _initPromise = tracked;
+  return tracked;
+}
+
+/**
+ * Flush any pending in-memory sync-state mutations atomically to disk.
+ * Safe to call at the end of `sync()`, before/after Full Re-sync, and on
+ * shutdown.
+ */
+export async function flushSyncState(): Promise<void> {
+  if (!_initialized) {
+    await initSyncState();
+  }
+  _writeScheduled = false;
+  const gen = _generation;
+  if (_writeInFlight) {
+    await _writeInFlight;
+  }
+  if (_dirty && gen === _generation) {
+    await drainPersistQueue(gen);
+  }
+}
+
+/**
+ * Reset the in-memory state store (intended for test isolation between runs).
+ */
+export function resetSyncStateStore(): void {
+  _generation++;
+  _state = null;
+  _initialized = false;
+  _initPromise = null;
+  _stateFilePath = null;
+  _dirty = false;
+  _writeScheduled = false;
+  _writeInFlight = null;
+  _lastFieldJson = {};
+  _preInitTouchedFields.clear();
+  _collectionIdToKeyCache.clear();
+}
+
+// ── Typed Sync-State Accessors (External JSON Store) ─────────────────
+
+export function getLastSyncTime(): string {
+  return ensureStateSync().lastSyncTime;
+}
+
+export function setLastSyncTime(value: string): void {
+  updateStateField("lastSyncTime", typeof value === "string" ? value : "");
+}
+
+export function getPushWatermark(): string {
+  return ensureStateSync().pushWatermark;
+}
+
+export function setPushWatermark(value: string): void {
+  updateStateField("pushWatermark", typeof value === "string" ? value : "");
+}
+
+export function getKeyMap(key: KeyMapPref): KeyMap {
+  if (key === "fileKeyMap") {
+    const fk = ensureStateSync().fileKeyMap;
+    const out: KeyMap = {};
+    for (const [mk, entry] of Object.entries(fk)) {
+      const k = getFileEntryKey(entry);
+      if (k) out[mk] = k;
+    }
+    return out;
+  }
+  return { ...ensureStateSync()[key] };
 }
 
 export function setKeyMap(key: KeyMapPref, map: KeyMap): void {
-  setPref(key, JSON.stringify(map));
+  if (key === "fileKeyMap") {
+    const normalized: FileKeyMap = {};
+    for (const [mk, v] of Object.entries(map)) {
+      if (typeof v === "string" && v) {
+        normalized[mk] = v;
+      }
+    }
+    updateStateField("fileKeyMap", normalized);
+    return;
+  }
+  updateStateField(key, normalizeKeyMapValue(map));
 }
 
 export function getFileKeyMap(): FileKeyMap {
-  const raw = getPref("fileKeyMap");
-  try {
-    const parsed = JSON.parse(raw || "{}");
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as FileKeyMap)
-      : {};
-  } catch {
-    return {};
+  const src = ensureStateSync().fileKeyMap;
+  const out: FileKeyMap = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (typeof v === "string") {
+      out[k] = v;
+    } else {
+      out[k] = v.extraKeys
+        ? { key: v.key, sha256: v.sha256 ?? null, extraKeys: [...v.extraKeys] }
+        : { key: v.key, sha256: v.sha256 ?? null };
+    }
   }
+  return out;
 }
 
 export function setFileKeyMap(map: FileKeyMap): void {
-  setPref("fileKeyMap", JSON.stringify(map));
+  updateStateField("fileKeyMap", normalizeFileKeyMapValue(map));
 }
 
 export function getFileEntryKey(
@@ -184,265 +1116,118 @@ export function getFileEntrySha256(
 }
 
 export function getNoteKeyMap(): Record<string, string> {
-  const raw = getPref("noteKeyMap");
-  try {
-    const parsed = JSON.parse(raw || "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "string" && v.length > 0) {
-        out[k] = v;
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
+  return { ...ensureStateSync().noteKeyMap };
 }
 
 export function setNoteKeyMap(map: Record<string, string>): void {
-  setPref("noteKeyMap", JSON.stringify(map));
+  updateStateField("noteKeyMap", normalizeNoteKeyMapValue(map));
 }
 
 export function getCollectionMetaMap(): CollectionMetaMap {
-  const raw = getPref("collectionMetaMap");
-  try {
-    const parsed = JSON.parse(raw || "{}");
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as CollectionMetaMap)
-      : {};
-  } catch {
-    return {};
+  const src = ensureStateSync().collectionMetaMap;
+  const out: CollectionMetaMap = {};
+  for (const [k, v] of Object.entries(src)) {
+    out[k] = { ...v };
   }
+  return out;
 }
 
 export function setCollectionMetaMap(map: CollectionMetaMap): void {
-  setPref("collectionMetaMap", JSON.stringify(map));
+  updateStateField("collectionMetaMap", normalizeCollectionMetaMapValue(map));
 }
 
 export function getItemSyncSnapshot(): ItemSyncSnapshotMap {
-  const raw = getPref("itemSyncSnapshot");
-  try {
-    const parsed = JSON.parse(raw || "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const out: ItemSyncSnapshotMap = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-      const entry = v as Partial<ItemSyncSnapshotEntry>;
-      out[k] = {
-        serverUpdatedAt:
-          typeof entry.serverUpdatedAt === "string"
-            ? entry.serverUpdatedAt
-            : "",
-        serverCollectionsUpdatedAt:
-          typeof entry.serverCollectionsUpdatedAt === "string"
-            ? entry.serverCollectionsUpdatedAt
-            : "",
-        collectionIds: Array.isArray(entry.collectionIds)
-          ? entry.collectionIds.filter(
-              (id): id is number =>
-                typeof id === "number" && Number.isInteger(id) && id > 0,
-            )
-          : [],
-        localModifiedMs:
-          typeof entry.localModifiedMs === "number" &&
-          Number.isFinite(entry.localModifiedMs)
-            ? entry.localModifiedMs
-            : 0,
-        populatedFields: Array.isArray(entry.populatedFields)
-          ? entry.populatedFields.filter(
-              (f): f is string => typeof f === "string" && f.length > 0,
-            )
-          : [],
-        inRoot: Boolean(entry.inMisciteSubtree ?? entry.inRoot),
-        inMisciteSubtree: Boolean(entry.inMisciteSubtree ?? entry.inRoot),
-        isOwnPublication: Boolean(entry.isOwnPublication),
-      };
-    }
-    return out;
-  } catch {
-    return {};
+  const src = ensureStateSync().itemSyncSnapshot;
+  const out: ItemSyncSnapshotMap = {};
+  for (const [k, v] of Object.entries(src)) {
+    out[k] = {
+      ...v,
+      collectionIds: [...v.collectionIds],
+      populatedFields: [...v.populatedFields],
+    };
   }
+  return out;
 }
 
 export function setItemSyncSnapshot(map: ItemSyncSnapshotMap): void {
-  setPref("itemSyncSnapshot", JSON.stringify(map));
+  updateStateField("itemSyncSnapshot", normalizeItemSyncSnapshotValue(map));
 }
 
 export function getCollectionSyncSnapshot(): CollectionSyncSnapshotMap {
-  const raw = getPref("collectionSyncSnapshot");
-  try {
-    const parsed = JSON.parse(raw || "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const out: CollectionSyncSnapshotMap = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-      const entry = v as Partial<CollectionSyncSnapshotEntry>;
-      if (typeof entry.path === "string") {
-        out[k] = {
-          path: entry.path,
-          serverUpdatedAt:
-            typeof entry.serverUpdatedAt === "string"
-              ? entry.serverUpdatedAt
-              : "",
-        };
-      }
-    }
-    return out;
-  } catch {
-    return {};
+  const src = ensureStateSync().collectionSyncSnapshot;
+  const out: CollectionSyncSnapshotMap = {};
+  for (const [k, v] of Object.entries(src)) {
+    out[k] = { ...v };
   }
+  return out;
 }
 
 export function setCollectionSyncSnapshot(
   map: CollectionSyncSnapshotMap,
 ): void {
-  setPref("collectionSyncSnapshot", JSON.stringify(map));
-}
-
-function getStringRecordPref(
-  prefName: "pendingZoteroKeys" | "pendingZoteroColKeys",
-): Record<string, string> {
-  const raw = getPref(prefName);
-  try {
-    const parsed = JSON.parse(raw || "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "string") {
-        const norm = normalizeZoteroKey(v);
-        if (norm) out[k] = norm;
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
+  updateStateField(
+    "collectionSyncSnapshot",
+    normalizeCollectionSyncSnapshotValue(map),
+  );
 }
 
 export function getPendingZoteroKeys(): Record<string, string> {
-  return getStringRecordPref("pendingZoteroKeys");
+  return { ...ensureStateSync().pendingZoteroKeys };
 }
 
 export function setPendingZoteroKeys(map: Record<string, string>): void {
-  setPref("pendingZoteroKeys", JSON.stringify(map));
+  updateStateField("pendingZoteroKeys", normalizeNormalizedKeyRecord(map));
 }
 
 export function getPendingZoteroColKeys(): Record<string, string> {
-  return getStringRecordPref("pendingZoteroColKeys");
+  return { ...ensureStateSync().pendingZoteroColKeys };
 }
 
 export function setPendingZoteroColKeys(map: Record<string, string>): void {
-  setPref("pendingZoteroColKeys", JSON.stringify(map));
+  updateStateField("pendingZoteroColKeys", normalizeNormalizedKeyRecord(map));
 }
 
 export function getDeferredConflictKeys(): DeferredConflictMap {
-  const raw = getPref("deferredConflictKeys");
-  try {
-    const parsed = JSON.parse(raw || "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const out: DeferredConflictMap = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      const normKey = normalizeZoteroKey(k);
-      if (!normKey || !v || typeof v !== "object" || Array.isArray(v)) {
-        continue;
-      }
-      const rec = v as Partial<DeferredConflictEntry>;
-      const mapKey =
-        typeof rec.mapKey === "string" && rec.mapKey.startsWith("m")
-          ? rec.mapKey
-          : "";
-      const winnerKey = normalizeZoteroKey(rec.winnerKey);
-      if (mapKey && winnerKey) {
-        out[normKey] = { mapKey, winnerKey };
-      }
-    }
-    return out;
-  } catch {
-    return {};
+  const src = ensureStateSync().deferredConflictKeys;
+  const out: DeferredConflictMap = {};
+  for (const [k, v] of Object.entries(src)) {
+    out[k] = { ...v };
   }
+  return out;
 }
 
 export function setDeferredConflictKeys(map: DeferredConflictMap): void {
-  setPref("deferredConflictKeys", JSON.stringify(map));
+  updateStateField(
+    "deferredConflictKeys",
+    normalizeDeferredConflictMapValue(map),
+  );
 }
 
 export function getRestoredItemKeys(): string[] {
-  const raw = getPref("restoredItemKeys");
-  try {
-    const parsed = JSON.parse(raw || "[]");
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .map((k) => (typeof k === "string" ? normalizeZoteroKey(k) : ""))
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
+  return [...ensureStateSync().restoredItemKeys];
 }
 
 export function setRestoredItemKeys(keys: string[]): void {
-  const unique = Array.from(
-    new Set(keys.map((k) => normalizeZoteroKey(k)).filter(Boolean)),
-  );
-  setPref("restoredItemKeys", JSON.stringify(unique));
+  updateStateField("restoredItemKeys", normalizeRestoredItemKeysValue(keys));
 }
 
 export function getDirtyCollectionItemTimes(): Record<string, number> {
-  const raw = getPref("dirtyCollectionItemTimes");
-  try {
-    const parsed = JSON.parse(raw || "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const out: Record<string, number> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "number" && Number.isFinite(v) && v > 0) {
-        out[k] = v;
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
+  return { ...ensureStateSync().dirtyCollectionItemTimes };
 }
 
 export function setDirtyCollectionItemTimes(map: Record<string, number>): void {
-  setPref("dirtyCollectionItemTimes", JSON.stringify(map));
+  updateStateField("dirtyCollectionItemTimes", normalizeDirtyTimesValue(map));
 }
 
 export function getSkippedFileHashes(): Record<string, string> {
-  const raw = getPref("skippedFileHashes");
-  try {
-    const parsed = JSON.parse(raw || "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "string" && v.length > 0) {
-        out[k] = v;
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
+  return { ...ensureStateSync().skippedFileHashes };
 }
 
 export function setSkippedFileHashes(map: Record<string, string>): void {
-  setPref("skippedFileHashes", JSON.stringify(map));
+  updateStateField("skippedFileHashes", normalizeSkippedFileHashesValue(map));
 }
 
+// Small UI summary pref (stays in Zotero.Prefs, ~150 bytes)
 export function getLastSyncStatus(): LastSyncStatus | null {
   const raw = getPref("lastSyncStatus");
   if (!raw) return null;
@@ -466,85 +1251,36 @@ export function setLastSyncStatus(status: LastSyncStatus | null): void {
   setPref("lastSyncStatus", status ? JSON.stringify(status) : "");
 }
 
-export interface DeleteQueueEntry {
-  type: string;
-  id: string;
-  ts: number;
+export function getDeleteQueue(): DeleteQueueEntry[] {
+  return ensureStateSync().deleteQueue.map((e) => ({ ...e }));
 }
 
-export function getDeleteQueue(): DeleteQueueEntry[] {
-  const raw = getPref("deleteQueue");
-  try {
-    const parsed = JSON.parse(raw || "[]");
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+export function setDeleteQueue(entries: DeleteQueueEntry[]): void {
+  updateStateField("deleteQueue", normalizeDeleteQueueValue(entries));
 }
 
 export function getRetryPullIds(): number[] {
-  const raw = getPref("retryPullIds");
-  try {
-    const parsed = JSON.parse(raw || "[]");
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (id): id is number =>
-        typeof id === "number" && Number.isInteger(id) && id > 0,
-    );
-  } catch {
-    return [];
-  }
+  return [...ensureStateSync().retryPullIds];
 }
 
 export function setRetryPullIds(ids: number[]): void {
-  const unique = Array.from(
-    new Set(
-      ids.filter(
-        (id) => typeof id === "number" && Number.isInteger(id) && id > 0,
-      ),
-    ),
-  );
-  setPref("retryPullIds", JSON.stringify(unique));
+  updateStateField("retryPullIds", normalizeRetryPullIdsValue(ids));
 }
 
 export function getRetryPushKeys(): string[] {
-  const raw = getPref("retryPushKeys");
-  try {
-    const parsed = JSON.parse(raw || "[]");
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (key): key is string => typeof key === "string" && key.length > 0,
-    );
-  } catch {
-    return [];
-  }
+  return [...ensureStateSync().retryPushKeys];
 }
 
 export function setRetryPushKeys(keys: string[]): void {
-  const unique = Array.from(
-    new Set(keys.filter((key) => typeof key === "string" && key.length > 0)),
-  );
-  setPref("retryPushKeys", JSON.stringify(unique));
+  updateStateField("retryPushKeys", normalizeStringListValue(keys));
 }
 
 export function getDirtyCollectionItemKeys(): string[] {
-  const raw = getPref("dirtyCollectionItemKeys");
-  try {
-    const parsed = JSON.parse(raw || "[]");
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (key): key is string => typeof key === "string" && key.length > 0,
-    );
-  } catch {
-    return [];
-  }
+  return [...ensureStateSync().dirtyCollectionItemKeys];
 }
 
 export function setDirtyCollectionItemKeys(keys: string[]): void {
-  const unique = Array.from(
-    new Set(keys.filter((key) => typeof key === "string" && key.length > 0)),
-  );
-  setPref("dirtyCollectionItemKeys", JSON.stringify(unique));
+  updateStateField("dirtyCollectionItemKeys", normalizeStringListValue(keys));
 }
 
 /**
@@ -569,7 +1305,7 @@ export function isSuppressDeleteNotifier(): boolean {
 
 function buildReverseMap(prefName: KeyMapPref): Record<string, string> {
   if (prefName === "fileKeyMap") {
-    const fileMap = getFileKeyMap();
+    const fileMap = ensureStateSync().fileKeyMap;
     const reverseByValue: Record<string, string> = {};
     for (const [mk, entry] of Object.entries(fileMap)) {
       for (const k of getFileEntryKeys(entry)) {
@@ -579,7 +1315,7 @@ function buildReverseMap(prefName: KeyMapPref): Record<string, string> {
     }
     return reverseByValue;
   }
-  const keyMap = getKeyMap(prefName);
+  const keyMap = ensureStateSync()[prefName];
   const reverseByValue: Record<string, string> = {};
   for (const [mk, v] of Object.entries(keyMap)) {
     const str = String(v);
@@ -820,7 +1556,7 @@ export function handleDeleteNotification(
     }
 
     if (queueChanged && deleteQueue) {
-      setPref("deleteQueue", JSON.stringify(deleteQueue));
+      setDeleteQueue(deleteQueue);
     }
     if (restoredChanged && restoredKeys) {
       setRestoredItemKeys(restoredKeys);
@@ -919,6 +1655,6 @@ export function handleDeleteNotification(
   }
 
   if (changed) {
-    setPref("deleteQueue", JSON.stringify(deleteQueue));
+    setDeleteQueue(deleteQueue);
   }
 }

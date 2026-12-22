@@ -48,8 +48,74 @@ export function extractHttpStatus(err: unknown): number | null {
   if (!err || typeof err !== "object") return null;
   const e = err as { status?: unknown; xmlhttp?: { status?: unknown } };
   if (typeof e.status === "number" && e.status > 0) return e.status;
-  if (typeof e.xmlhttp?.status === "number" && e.xmlhttp.status > 0) {
-    return e.xmlhttp.status;
+  try {
+    if (typeof e.xmlhttp?.status === "number" && e.xmlhttp.status > 0) {
+      return e.xmlhttp.status;
+    }
+  } catch {
+    // Ignore getter errors on exotic XHR objects
+  }
+  return null;
+}
+
+function getObjectTag(value: unknown): string {
+  return Object.prototype.toString.call(value);
+}
+
+function isArrayBufferLike(value: unknown): value is ArrayBuffer {
+  return (
+    value instanceof ArrayBuffer ||
+    getObjectTag(value) === "[object ArrayBuffer]"
+  );
+}
+
+function isBlobLike(value: unknown): boolean {
+  return (
+    (typeof Blob !== "undefined" && value instanceof Blob) ||
+    getObjectTag(value) === "[object Blob]"
+  );
+}
+
+function parseJsonObjectCandidate(
+  candidate: unknown,
+): Record<string, unknown> | null {
+  if (!candidate) return null;
+  if (isArrayBufferLike(candidate)) {
+    try {
+      const text = new TextDecoder("utf-8").decode(new Uint8Array(candidate));
+      return parseJsonObjectCandidate(text);
+    } catch {
+      return null;
+    }
+  }
+  if (ArrayBuffer.isView(candidate)) {
+    try {
+      const bytes = new Uint8Array(
+        candidate.buffer,
+        candidate.byteOffset,
+        candidate.byteLength,
+      );
+      const text = new TextDecoder("utf-8").decode(bytes);
+      return parseJsonObjectCandidate(text);
+    } catch {
+      return null;
+    }
+  }
+  if (isBlobLike(candidate)) {
+    return null;
+  }
+  if (typeof candidate === "object" && !Array.isArray(candidate)) {
+    return candidate as Record<string, unknown>;
+  }
+  if (typeof candidate === "string") {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Not valid JSON
+    }
   }
   return null;
 }
@@ -61,28 +127,45 @@ export function extractHttpErrorBody(
   const e = err as {
     body?: unknown;
     data?: unknown;
-    xmlhttp?: { response?: unknown; responseText?: unknown };
+    xmlhttp?: {
+      responseType?: unknown;
+      response?: unknown;
+      responseText?: unknown;
+    };
   };
-  const candidates = [
-    e.body,
-    e.data,
-    e.xmlhttp?.response,
-    e.xmlhttp?.responseText,
-  ];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    if (typeof candidate === "object" && !Array.isArray(candidate)) {
-      return candidate as Record<string, unknown>;
+
+  const directBody = parseJsonObjectCandidate(e.body);
+  if (directBody) return directBody;
+
+  const directData = parseJsonObjectCandidate(e.data);
+  if (directData) return directData;
+
+  const xhr = e.xmlhttp;
+  if (!xhr || typeof xhr !== "object") return null;
+
+  try {
+    const fromResponse = parseJsonObjectCandidate(xhr.response);
+    if (fromResponse) return fromResponse;
+  } catch {
+    // Ignore XHR response getter failures
+  }
+
+  // Gecko/Firefox/Zotero throws InvalidStateError if responseText is accessed
+  // when responseType is anything other than "" or "text" (e.g. "json",
+  // "arraybuffer", "blob"). Guard responseType before touching responseText!
+  let responseType = "";
+  try {
+    if (typeof xhr.responseType === "string") {
+      responseType = xhr.responseType;
     }
-    if (typeof candidate === "string") {
-      try {
-        const parsed = JSON.parse(candidate);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        // Not valid JSON
-      }
+  } catch {
+    return null;
+  }
+  if (responseType === "" || responseType === "text") {
+    try {
+      return parseJsonObjectCandidate(xhr.responseText);
+    } catch {
+      return null;
     }
   }
   return null;
@@ -146,7 +229,11 @@ function isNetworkOrTimeoutError(err: unknown): boolean {
     message?: unknown;
     xmlhttp?: { status?: unknown };
   };
-  if (e.status === 0 || e.xmlhttp?.status === 0) return true;
+  try {
+    if (e.status === 0 || e.xmlhttp?.status === 0) return true;
+  } catch {
+    // Ignore getter errors
+  }
   const text = `${String(e.name ?? "")} ${String(e.message ?? "")}`;
   return /timeout|timed out|network|offline|abort|econn|enotfound|ehostunreach/i.test(
     text,
@@ -469,7 +556,11 @@ export class MisciteApiClient {
       responseType: "arraybuffer",
       timeout: FILE_REQUEST_TIMEOUT_MS,
     });
-    return new Uint8Array(response.response as ArrayBuffer);
+    const raw = response.response as unknown;
+    if (ArrayBuffer.isView(raw)) {
+      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    }
+    return new Uint8Array(raw as ArrayBuffer);
   }
 
   async uploadFile(

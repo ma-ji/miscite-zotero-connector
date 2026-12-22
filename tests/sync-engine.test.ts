@@ -28,15 +28,26 @@ import {
   getFileKeyMap,
   getItemSyncSnapshot,
   getKeyMap,
+  getLastSyncTime,
   getNoteKeyMap,
   getPendingZoteroColKeys,
   getPendingZoteroKeys,
+  getPushWatermark,
   getRestoredItemKeys,
   getRetryPullIds,
   getRetryPushKeys,
+  getSyncStateFilePath,
   setFileKeyMap,
+  setNoteKeyMap,
+  setPushWatermark,
+  type FileKeyMap,
 } from "../src/modules/sync-state";
-import { MockZoteroEnv, formatSqlUtc, sha256Of } from "./helpers/zotero-mock";
+import {
+  MockZoteroEnv,
+  formatSqlUtc,
+  makeStrictGeckoXhr,
+  sha256Of,
+} from "./helpers/zotero-mock";
 
 function makeServerItem(overrides: Partial<MisciteItem> = {}): MisciteItem {
   return {
@@ -196,8 +207,8 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
 
     assert.equal(res.created, 1);
     assert.equal(res.errors, 0);
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:34:56Z");
-    assert.notEqual(env.getPref("pushWatermark"), "2026-05-01T00:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:34:56Z");
+    assert.notEqual(getPushWatermark(), "2026-05-01T00:00:00Z");
     assert.deepEqual(getRetryPullIds(), []);
     assert.deepEqual(getRetryPushKeys(), []);
   });
@@ -233,7 +244,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     const res1 = await engine.sync(api);
 
     assert.equal(res1.errors, 1);
-    assert.equal(env.getPref("lastSyncTime"), "2026-05-01T00:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-05-01T00:00:00Z");
     assert.deepEqual(getRetryPullIds(), [42]);
 
     // Sync 2: DB lock clears -> succeeds, retryPullIds clears, lastSyncTime advances
@@ -244,7 +255,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     assert.equal(res2.updated, 1);
     assert.equal(failingLocal.getField("title"), "New Title");
     assert.deepEqual(getRetryPullIds(), []);
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:00:00Z");
   });
 
   it("holds back lastSyncTime and queues retryPullIds on pull file download error or hash mismatch", async () => {
@@ -291,14 +302,14 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     // Sync 1: hash mismatch -> holds back lastSyncTime & queues item 77
     const r1 = await engine.sync(api);
     assert.equal(r1.errors, 1);
-    assert.equal(env.getPref("lastSyncTime"), "2026-05-01T00:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-05-01T00:00:00Z");
     assert.deepEqual(getRetryPullIds(), [77]);
 
     // Sync 2: download error -> still holds back lastSyncTime
     failMode = "error";
     const r2 = await engine.sync(api);
     assert.equal(r2.errors, 1);
-    assert.equal(env.getPref("lastSyncTime"), "2026-05-01T00:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-05-01T00:00:00Z");
     assert.deepEqual(getRetryPullIds(), [77]);
 
     // Sync 3: download succeeds -> file mapped, queue cleared, watermark advances
@@ -306,7 +317,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     const r3 = await engine.sync(api);
     assert.equal(r3.errors, 0);
     assert.deepEqual(getRetryPullIds(), []);
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:00:00Z");
     assert.ok(getKeyMap("fileKeyMap")["m301"]);
   });
 
@@ -343,7 +354,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     assert.equal(res.created, 1);
     assert.equal(res.errors, 0);
     assert.deepEqual(getRetryPullIds(), []);
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T13:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T13:00:00Z");
     assert.ok(getKeyMap("itemKeyMap")["m88"]);
   });
 
@@ -371,7 +382,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     assert.equal(res.created, 1);
     assert.equal(res.errors, 0);
     assert.deepEqual(getRetryPullIds(), []);
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T13:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T13:00:00Z");
   });
 
   it("holds back lastSyncTime when _pullCollections encounters an error", async () => {
@@ -401,7 +412,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     const res = await engine.sync(api);
 
     assert.equal(res.errors, 1);
-    assert.equal(env.getPref("lastSyncTime"), "2026-05-01T00:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-05-01T00:00:00Z");
   });
 
   it("holds back pushWatermark and persists retryPushKeys when item or file push fails, then retries even when dateModified <= pushWatermark", async () => {
@@ -467,25 +478,25 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     // Sync 1: updateItem fails -> pushWatermark held back, PUSH_ITEM queued
     const r1 = await engine.sync(api);
     assert.equal(r1.errors, 1);
-    assert.equal(env.getPref("pushWatermark"), oldWatermark);
+    assert.equal(getPushWatermark(), oldWatermark);
     assert.deepEqual(getRetryPushKeys(), ["PUSH_ITEM"]);
 
     // Sync 2: updateItem succeeds, uploadFile fails -> pushWatermark still held back
     failUpdate = false;
     const r2 = await engine.sync(api);
     assert.equal(r2.errors, 1);
-    assert.equal(env.getPref("pushWatermark"), oldWatermark);
+    assert.equal(getPushWatermark(), oldWatermark);
     assert.deepEqual(getRetryPushKeys(), ["PUSH_ITEM"]);
 
     // Sync 3: even if pushWatermark were newer than dateModified, retryPushKeys forces retry
-    env.setPref("pushWatermark", "2026-06-01T20:00:00.000Z");
+    setPushWatermark("2026-06-01T20:00:00.000Z");
     failUpload = false;
     const r3 = await engine.sync(api);
     assert.equal(r3.errors, 0);
     assert.equal(updateCalls, 3);
     assert.equal(uploadCalls, 2);
     assert.deepEqual(getRetryPushKeys(), []);
-    assert.notEqual(env.getPref("pushWatermark"), "2026-06-01T20:00:00.000Z");
+    assert.notEqual(getPushWatermark(), "2026-06-01T20:00:00.000Z");
   });
 
   it("computes getEffectiveModifiedDate from max of item and non-deleted attachments", () => {
@@ -718,8 +729,8 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     assert.equal(res.errors, 2);
     // m61 (404) counted as deleted, m60 stays in deleteQueue
     assert.equal(res.deleted, 1);
-    assert.equal(env.getPref("pushWatermark"), oldPushWatermark);
-    const remainingDeletes = JSON.parse(env.getPref("deleteQueue") as string);
+    assert.equal(getPushWatermark(), oldPushWatermark);
+    const remainingDeletes = getDeleteQueue();
     assert.equal(remainingDeletes.length, 1);
     assert.equal(remainingDeletes[0].id, "m60");
   });
@@ -798,7 +809,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     assert.equal(r1.errors, 0);
     assert.equal(r1.created, 2);
     assert.equal(page, 2);
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:00:00Z");
     // Sync 1 PUTs were strictly silent zotero_item_key bindings (no metadata pushes)
     assert.equal(sync1PutPayloads.length, 2);
     for (const payload of sync1PutPayloads) {
@@ -958,7 +969,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     assert.ok(item.getCollections().includes(localReadlist.id));
     assert.ok(item.getCollections().includes(localOwnPubs.id));
     // pushWatermark advanced cleanly
-    assert.notEqual(env.getPref("pushWatermark"), "2026-05-01T00:00:00.000Z");
+    assert.notEqual(getPushWatermark(), "2026-05-01T00:00:00.000Z");
   });
 
   it("pushes unmapped dragged items and dirty collection-item moves even when dateModified <= pushWatermark", async () => {
@@ -1142,8 +1153,8 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
       deleted: true,
     });
     zItem.notes.push(syncedNote2.id);
-    env.setPref("noteKeyMap", JSON.stringify({ m70: syncedNote2.key }));
-    env.setPref("pushWatermark", "2026-06-01T15:00:00.000Z");
+    setNoteKeyMap({ m70: syncedNote2.key });
+    setPushWatermark("2026-06-01T15:00:00.000Z");
     env.seedCollectionItems(root, zItem.id);
 
     let pushedPayload: Partial<MisciteItem> | null = null;
@@ -1499,7 +1510,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     assert.equal(pushedUpdates.length, 1);
     assert.deepEqual(pushedUpdates[0].collection_ids, [21]);
     // lastSyncTime advanced past server write timestamp (zero self-echo!)
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:05Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:00:05Z");
     assert.deepEqual(getItemSyncSnapshot()["m50"]?.collectionIds, [21]);
   });
 
@@ -1620,7 +1631,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     assert.equal(getKeyMap("itemKeyMap")["m504"], "REST0104");
     assert.deepEqual(getRestoredItemKeys(), []);
     // pushWatermark advanced cleanly (not frozen!) and floored to whole seconds
-    const pw = env.getPref("pushWatermark") as string;
+    const pw = getPushWatermark();
     assert.notEqual(pw, "2026-06-01T10:00:00.000Z");
     assert.equal(pw.endsWith(".000Z"), true);
     assert.equal(floorToWholeSecondsMs(1700000000999), 1700000000000);
@@ -1768,7 +1779,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
       m200: "KEY_PCA1",
       m201: "KEY_PCA2",
     });
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:00:00Z");
 
     // Now Zotero Sync delivers KEY_PCA1 to PC-B!
     const delivered = env.addItem({
@@ -2710,7 +2721,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     assert.equal(snap["m1"]?.serverUpdatedAt, "2026-06-01T12:00:10Z");
     assert.equal(snap["m2"]?.serverUpdatedAt, "2026-06-01T12:00:05Z");
     // Cycle-wide lastSyncTime still advances to the max across all pushed items
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:10Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:00:10Z");
   });
 
   it("erases parent+child deleted_collections tombstones deepest-first rescuing child items and cleans up 410 on arrived pending items", async () => {
@@ -3754,7 +3765,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     assert.deepEqual(getDeferredConflictKeys(), {
       LOCDUP02: { mapKey: "m777", winnerKey: "WIN_KEY9" },
     });
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:00:00Z");
     assert.equal(postCount, 1);
 
     // Cycle 2 (5 min later, WIN_KEY9 still in flight): ZERO repeat POST /items -> 409!
@@ -3786,7 +3797,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     const r2 = await engine.sync(api2);
     assert.equal(r2.errors, 0);
     assert.equal(postCount, 1);
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:05:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:05:00Z");
 
     // Cycle 3: WIN_KEY9 arrives via Zotero Sync -> links m777, cleans up superseded LOCDUP02!
     const winnerArrived = env.addItem({
@@ -3834,7 +3845,7 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     assert.equal(itemDup.deleted, true);
     assert.deepEqual(getPendingZoteroKeys(), {});
     assert.deepEqual(getDeferredConflictKeys(), {});
-    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:10:00Z");
+    assert.equal(getLastSyncTime(), "2026-06-01T12:10:00Z");
   });
 
   it("force-relinks single-PC 409 conflicts when Zotero Sync is not configured", async () => {
@@ -4261,5 +4272,231 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     assert.equal(root.hasItem(winner.id), false);
     assert.deepEqual(getRetryPullIds(), []);
     assert.deepEqual(putPayloads, []);
+  });
+
+  it("prunes orphaned fileKeyMap entries in Phase 1c (purged attachments & detached personal items) without deleting remote files", async () => {
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "COLA0010",
+      name: "Project",
+      parentKey: root.key,
+    });
+    const personalCol = env.addCollection({
+      key: "PERS0001",
+      name: "Outside Personal",
+    });
+
+    // Live synced item with live attachment -> MUST be kept!
+    const liveAtt = env.addItem({
+      key: "ATT_KEEP",
+      itemType: "attachment",
+    });
+    const syncedItem = env.addItem({
+      key: "ITEM_KEEP",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Synced Paper" },
+      attachments: [liveAtt.id],
+    });
+    env.seedCollectionItems(colA, syncedItem.id);
+
+    // Unmapped personal item outside miscite.review carrying an old fileKeyMap attachment -> MUST be pruned!
+    const detachedAtt = env.addItem({
+      key: "ATT_DETACH",
+      itemType: "attachment",
+    });
+    const personalItem = env.addItem({
+      key: "ITEM_PERS",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Personal Only Paper" },
+      attachments: [detachedAtt.id],
+    });
+    env.seedCollectionItems(personalCol, personalItem.id);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("collectionKeyMap", JSON.stringify({ m10: "COLA0010" }));
+    env.setPref("itemKeyMap", JSON.stringify({ m1: "ITEM_KEEP" }));
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m1: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [10],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+          inMisciteSubtree: true,
+        },
+      }),
+    );
+    setFileKeyMap({
+      m101: { key: "ATT_KEEP", sha256: sha256Of("keep") },
+      m102: { key: "ATT_PURGED_GONE", sha256: sha256Of("purged") },
+      m103: { key: "ATT_DETACH", sha256: sha256Of("detached") },
+    });
+
+    const deletedFileIds: number[] = [];
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      deleteFile: async (id: number) => {
+        deletedFileIds.push(id);
+        return { ok: true, server_time: "2026-06-01T12:00:00Z" };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    assert.deepEqual(deletedFileIds, []);
+    const finalFileMap = getFileKeyMap();
+    assert.deepEqual(Object.keys(finalFileMap), ["m101"]);
+    assert.equal(getFileEntryKey(finalFileMap["m101"]), "ATT_KEEP");
+  });
+
+  it("handles strict Gecko responseType=json 409 Conflict without InvalidStateError and persists large >32 KB state to external JSON with zero large pref writes", async () => {
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "COLA0010",
+      name: "Project",
+      parentKey: root.key,
+    });
+
+    // Seed 350 live synced items+attachments so fileKeyMap exceeds 35 KB
+    const itemMap: Record<string, string> = {};
+    const snapMap: Record<string, unknown> = {};
+    const bigFileMap: FileKeyMap = {};
+    for (let i = 1; i <= 350; i++) {
+      const att = env.addItem({
+        key: `ATT${String(i).padStart(5, "0")}`,
+        itemType: "attachment",
+      });
+      const it = env.addItem({
+        key: `ITM${String(i).padStart(5, "0")}`,
+        dateModified: "2026-06-01 10:00:00",
+        fields: { title: `Paper ${i}` },
+        attachments: [att.id],
+      });
+      env.seedCollectionItems(colA, it.id);
+      itemMap[`m${i}`] = it.key;
+      snapMap[`m${i}`] = {
+        serverUpdatedAt: "2026-06-01T10:00:00Z",
+        serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+        collectionIds: [10],
+        localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+        populatedFields: [],
+        inRoot: true,
+        inMisciteSubtree: true,
+      };
+      bigFileMap[`m${i}`] = {
+        key: att.key,
+        sha256: sha256Of(`pdf-content-${i}`),
+      };
+    }
+
+    // Plus 1 item whose PUT hits a strict Gecko 409 Conflict (responseType: "json" -> responseText throws InvalidStateError!)
+    const confItem = env.addItem({
+      key: "GECKO409",
+      dateModified: "2026-06-01 11:30:00",
+      fields: { title: "Gecko Strict XHR 409 Item" },
+    });
+    env.seedCollectionItems(colA, confItem.id);
+    itemMap["m9999"] = "GECKO409";
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("collectionKeyMap", JSON.stringify({ m10: "COLA0010" }));
+    env.setPref("itemKeyMap", JSON.stringify(itemMap));
+    env.setPref("itemSyncSnapshot", JSON.stringify(snapMap));
+    env.setPref("fileKeyMap", JSON.stringify(bigFileMap));
+    env.largePrefWrites = [];
+
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number) => {
+        if (id === 9999) {
+          const err = new Error("HTTP 409") as Error & {
+            status: number;
+            xmlhttp: unknown;
+          };
+          err.status = 409;
+          err.xmlhttp = makeStrictGeckoXhr({
+            status: 409,
+            responseType: "json",
+            response: {
+              detail: "Another library item already uses this Zotero key.",
+              conflicting_item_id: 8888,
+              existing_zotero_item_key: "GECKO409",
+            },
+          });
+          throw err;
+        }
+        return {
+          data: makeServerItem({ id, collection_ids: [10] }),
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+      getItem: async (id: number) => ({
+        data: makeServerItem({
+          id,
+          title: "Gecko Strict XHR 409 Item",
+          zotero_item_key: "GECKO409",
+          collection_ids: [10],
+          updated_at: "2026-06-01T11:00:00Z",
+          collections_updated_at: "2026-06-01T11:00:00Z",
+        }),
+        server_time: "2026-06-01T12:00:01Z",
+        has_more: false,
+      }),
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    assert.equal(getKeyMap("itemKeyMap")["m8888"], "GECKO409");
+    assert.equal(getKeyMap("itemKeyMap")["m9999"], undefined);
+    assert.equal(getLastSyncTime(), "2026-06-01T12:00:00Z");
+
+    // ZERO large writes to Zotero.Prefs (>4 KB), and external JSON file persisted cleanly!
+    assert.equal(env.largePrefWrites.length, 0);
+    assert.equal(env.getPref("fileKeyMap"), undefined);
+    const statePath = getSyncStateFilePath()!;
+    assert.equal(env.files.has(statePath), true);
+    const persistedBytes = env.files.get(statePath)!.byteLength;
+    assert.ok(persistedBytes > 32_000);
+    const persisted = JSON.parse(
+      new TextDecoder().decode(env.files.get(statePath)!),
+    );
+    assert.equal(Object.keys(persisted.fileKeyMap).length, 350);
+    assert.equal(persisted.itemKeyMap["m8888"], "GECKO409");
   });
 });
