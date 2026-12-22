@@ -20,9 +20,11 @@ import {
   type UpdateItemRequest,
 } from "../src/modules/miscite-api";
 import {
+  getDeferredConflictKeys,
   getDeleteQueue,
   getDirtyCollectionItemKeys,
   getFileEntryKey,
+  getFileEntryKeys,
   getFileKeyMap,
   getItemSyncSnapshot,
   getKeyMap,
@@ -32,6 +34,7 @@ import {
   getRestoredItemKeys,
   getRetryPullIds,
   getRetryPushKeys,
+  setFileKeyMap,
 } from "../src/modules/sync-state";
 import { MockZoteroEnv, formatSqlUtc, sha256Of } from "./helpers/zotero-mock";
 
@@ -1267,7 +1270,7 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
     assert.equal(mlCols.length, 1);
     assert.equal(childCol.parentKey, parentCol.key);
 
-    // Now server deletes BOTH m10 and m11 -> child must erase before parent so childItem moves to root!
+    // Now server deletes BOTH m10 and m11 -> child must erase before parent so childItem is rescued into Unfiled (not orphaned or hidden in rootCol)!
     const apiDelete = makeStubApi({
       listCollections: async () => ({
         data: [makeServerCollection()],
@@ -1276,7 +1279,12 @@ describe("SyncEngine watermarks, retries, attachments, and clock skew", () => {
       }),
     });
     await engine.sync(apiDelete);
-    assert.equal(root.hasItem(childItem.id), true);
+    const unfiledCol = Array.from(env.collections.values()).find(
+      (c) => !c.deleted && c.name === "Unfiled" && c.parentKey === root.key,
+    );
+    assert.ok(unfiledCol);
+    assert.equal(unfiledCol.hasItem(childItem.id), true);
+    assert.equal(root.hasItem(childItem.id), false);
   });
 
   it("protects re-linked items from tombstones, pre-seeds claimedKeys, and cancels delete for items restored from Trash", async () => {
@@ -1693,10 +1701,15 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     // Personal Zotero copy stays alive outside miscite.review
     assert.equal(removedItem.deleted, false);
     assert.equal(getKeyMap("itemKeyMap")["m1"], undefined);
-    // Own publications and legacy items survived and were adopted into rootCol
+    // Own publications and legacy items survived and were adopted into miscite.review/Unfiled (without hidden rootCol)
     assert.equal(getKeyMap("itemKeyMap")["m2"], "OWNP0002");
     assert.equal(getKeyMap("itemKeyMap")["m3"], "LEG00003");
-    assert.equal(root.hasItem(legacyItem.id), true);
+    const adoptedUnfiled = Array.from(env.collections.values()).find(
+      (c) => !c.deleted && c.name === "Unfiled" && c.parentKey === root.key,
+    );
+    assert.ok(adoptedUnfiled);
+    assert.equal(adoptedUnfiled.hasItem(legacyItem.id), true);
+    assert.equal(root.hasItem(legacyItem.id), false);
   });
 
   it("defers in-flight Zotero-Synced keys on PC-B and rolls back speculative duplicates on CAS 409 with skipDeleteLog", async () => {
@@ -1987,12 +2000,17 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     const liveCols = Array.from(env.collections.values()).filter(
       (c) => !c.deleted,
     );
-    // 1. Only ONE miscite.review root survived, and twinRoot's item was preserved
+    // 1. Only ONE miscite.review root survived, and twinRoot's item was preserved (filed into Unfiled without hidden rootCol)
     assert.equal(
       liveCols.filter((c) => c.name.toLowerCase() === "miscite.review").length,
       1,
     );
-    assert.equal(root.hasItem(twinRootItem.id), true);
+    const survivingUnfiled = liveCols.find(
+      (c) => c.name === "Unfiled" && c.parentKey === root.key,
+    );
+    assert.ok(survivingUnfiled);
+    assert.equal(survivingUnfiled.hasItem(twinRootItem.id), true);
+    assert.equal(root.hasItem(twinRootItem.id), false);
     assert.equal(twinRoot.deleted, true);
 
     // 2. Every duplicate group collapsed to exactly 1 canonical folder
@@ -2643,6 +2661,8 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     assert.equal(item3.getCollections().includes(col50.id), true);
     assert.equal(item3.getCollections().includes(col10.id), false);
     assert.equal(item3.getCollections().includes(unfiledCol.id), false);
+    // Transient rootCol anchor is cleanly stripped once col50 arrives!
+    assert.equal(item3.getCollections().includes(root.id), false);
     assert.deepEqual(sync2Puts, []);
   });
 
@@ -2759,8 +2779,13 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     const engine = new SyncEngine();
     const res = await engine.sync(api);
     assert.equal(res.errors, 0);
-    // Child item rescued into rootCol before parent/child collections erased!
-    assert.equal(root.hasItem(rescuedItem.id), true);
+    // Child item rescued into Unfiled (not orphaned or hidden in rootCol) before parent/child collections erased!
+    const rescuedUnfiled = Array.from(env.collections.values()).find(
+      (c) => !c.deleted && c.name === "Unfiled" && c.parentKey === root.key,
+    );
+    assert.ok(rescuedUnfiled);
+    assert.equal(rescuedUnfiled.hasItem(rescuedItem.id), true);
+    assert.equal(root.hasItem(rescuedItem.id), false);
     assert.equal(parentCol.deleted, true);
     assert.equal(childCol.deleted, true);
     // Arrived 410 pending item was trashed & its keymap cleaned up (no dangling mapping!)
@@ -2957,13 +2982,1284 @@ describe("Two-Computer Mirror Sync (v0.3.0) & Bug Report id=6 duplicate-collecti
     assert.equal(Zotero.DB.inTransaction(), false);
     assert.equal(subB.deleted, true);
     assert.equal(subA.hasItem(localOnlyInSub.id), true);
-    assert.equal(root.hasItem(localOnlyInSub.id), true);
+    assert.equal(root.hasItem(localOnlyInSub.id), false);
     assert.equal(localOnlyInSub.dateModified, "2026-06-01 10:00:00");
-    // Newly created pulled item also landed in both rootCol and Project
+    // Newly created pulled item landed cleanly in Project (without hidden rootCol)
     const pulledKey = getKeyMap("itemKeyMap")["m500"] as string;
     const pulledItem = Zotero.Items.getByLibraryAndKey(1, pulledKey);
     assert.ok(pulledItem);
-    assert.equal(root.hasItem(pulledItem.id), true);
+    assert.equal(root.hasItem(pulledItem.id), false);
     assert.equal(subA.hasItem(pulledItem.id), true);
+  });
+
+  it("auto-migrates hidden rootCol off v0.3.1 items so moving to a personal collection or removing from Unfiled never bounces back into Unfiled", async () => {
+    const root = env.collections.get(rootColId)!;
+    const unfiled = env.addCollection({
+      key: "UNF00022",
+      name: "Unfiled",
+      parentKey: root.key,
+    });
+    const colA = env.addCollection({
+      key: "COLA0051",
+      name: "campaign_study / _to-verify",
+      parentKey: root.key,
+    });
+    const colB = env.addCollection({
+      key: "COLB0050",
+      name: "campaign_study",
+      parentKey: root.key,
+    });
+    const personalCol = env.addCollection({
+      key: "PERS9999",
+      name: "My Personal Reading",
+    });
+
+    // Simulate legacy v0.3.1 state: item9447 sits in BOTH hidden rootCol AND colA!
+    const item9447 = env.addItem({
+      key: "ZHFVA6K2",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Calculating DAF Payout" },
+      collections: [root.id, colA.id],
+    });
+    // Second item that will move between two mapped miscite.review subcollections (colA -> colB)
+    const itemMoveInside = env.addItem({
+      key: "INMOVE01",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Moved Inside Miscite" },
+      collections: [root.id, colA.id],
+    });
+    // Third item already in Unfiled (with hidden rootCol) that user will remove from Unfiled
+    const itemUnfiled = env.addItem({
+      key: "UNFREM01",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Remove From Unfiled" },
+      collections: [root.id, unfiled.id],
+    });
+    env.seedCollectionItems(root, [
+      item9447.id,
+      itemMoveInside.id,
+      itemUnfiled.id,
+    ]);
+    env.seedCollectionItems(colA, [item9447.id, itemMoveInside.id]);
+    env.seedCollectionItems(unfiled, itemUnfiled.id);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({
+        m9447: "ZHFVA6K2",
+        m9448: "INMOVE01",
+        m9449: "UNFREM01",
+      }),
+    );
+    env.setPref(
+      "collectionKeyMap",
+      JSON.stringify({ m22: "UNF00022", m50: "COLB0050", m51: "COLA0051" }),
+    );
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m9447: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [51],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+        },
+        m9448: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [51],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+        },
+        m9449: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+        },
+      }),
+    );
+
+    const serverCols = [
+      makeServerCollection({
+        id: 22,
+        name: "Unfiled",
+        is_default: true,
+        is_system: true,
+        zotero_collection_key: "UNF00022",
+      }),
+      makeServerCollection({
+        id: 50,
+        name: "campaign_study",
+        is_default: false,
+        is_system: false,
+        zotero_collection_key: "COLB0050",
+      }),
+      makeServerCollection({
+        id: 51,
+        name: "campaign_study / _to-verify",
+        is_default: false,
+        is_system: false,
+        zotero_collection_key: "COLA0051",
+      }),
+    ];
+    const puts: Array<{ id: number; cols?: number[] }> = [];
+    const deletedIds: number[] = [];
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: serverCols,
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        puts.push({ id, cols: fields.collection_ids });
+        return {
+          data: makeServerItem({
+            id,
+            zotero_item_key: fields.zotero_item_key,
+            collection_ids:
+              fields.collection_ids && fields.collection_ids.length > 0
+                ? fields.collection_ids
+                : [22],
+            updated_at: "2026-06-01T12:05:00Z",
+            collections_updated_at: "2026-06-01T12:05:00Z",
+          }),
+          server_time: "2026-06-01T12:05:00Z",
+          has_more: false,
+        };
+      },
+      deleteItem: async (id: number) => {
+        deletedIds.push(id);
+        return { ok: true, server_time: "2026-06-01T12:05:00Z" };
+      },
+    });
+
+    env.bumpDateModifiedOnSave = true;
+    const engine = new SyncEngine();
+
+    // Sync 1 (v0.3.2 upgrade): auto-strips hidden rootCol from all 3 items with 0 PUTs & untouched dateModified!
+    const r1 = await engine.sync(api);
+    assert.equal(r1.errors, 0);
+    assert.deepEqual(puts, []);
+    assert.deepEqual(deletedIds, []);
+    assert.equal(root.hasItem(item9447.id), false);
+    assert.equal(colA.hasItem(item9447.id), true);
+    assert.equal(root.hasItem(itemMoveInside.id), false);
+    assert.equal(colA.hasItem(itemMoveInside.id), true);
+    assert.equal(root.hasItem(itemUnfiled.id), false);
+    assert.equal(unfiled.hasItem(itemUnfiled.id), true);
+    assert.equal(item9447.dateModified, "2026-06-01 10:00:00");
+
+    // Now user moves in Zotero:
+    // - item9447: colA -> personalCol (outside miscite.review)
+    // - itemMoveInside: colA -> colB (inside miscite.review)
+    // - itemUnfiled: removed from Unfiled
+    item9447.removeFromCollection(colA.id);
+    item9447.addToCollection(personalCol.id);
+    itemMoveInside.removeFromCollection(colA.id);
+    itemMoveInside.addToCollection(colB.id);
+    itemUnfiled.removeFromCollection(unfiled.id);
+
+    // Sync 2:
+    // - item9447 & itemUnfiled cleanly DELETE from miscite (NEVER bounce into Unfiled!)
+    // - item9447 stays alive in personalCol!
+    // - itemMoveInside cleanly updates to [50] (colB) with zero Unfiled & zero DELETE!
+    const r2 = await engine.sync(api);
+    assert.equal(r2.errors, 0);
+    assert.deepEqual(
+      deletedIds.sort((a, b) => a - b),
+      [9447, 9449],
+    );
+    assert.deepEqual(puts, [{ id: 9448, cols: [50] }]);
+    assert.equal(item9447.deleted, false);
+    assert.equal(personalCol.hasItem(item9447.id), true);
+    assert.equal(unfiled.hasItem(item9447.id), false);
+    assert.equal(root.hasItem(item9447.id), false);
+    assert.equal(unfiled.hasItem(itemUnfiled.id), false);
+    assert.equal(colB.hasItem(itemMoveInside.id), true);
+    assert.equal(colA.hasItem(itemMoveInside.id), false);
+    assert.equal(unfiled.hasItem(itemMoveInside.id), false);
+    assert.equal(root.hasItem(itemMoveInside.id), false);
+  });
+
+  it("preserves personal Zotero items outside miscite.review on server tombstones and 410 Gone while trashing miscite-only items", async () => {
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "COLA0010",
+      name: "ProjectA",
+      parentKey: root.key,
+    });
+    const personal = env.addCollection({
+      key: "PERS0001",
+      name: "My Thesis",
+    });
+
+    // 1. Server tombstone (deleted_items) for item in BOTH colA + personal -> detach only, DO NOT trash!
+    const personalTomb = env.addItem({
+      key: "PTOMB001",
+      fields: { title: "Personal + Miscite Tombstone" },
+    });
+    env.seedCollectionItems(colA, personalTomb.id);
+    env.seedCollectionItems(root, personalTomb.id);
+    env.seedCollectionItems(personal, personalTomb.id);
+
+    // 2. Server tombstone (deleted_items) for item ONLY in colA -> trash!
+    const misciteOnlyTomb = env.addItem({
+      key: "MTOMB002",
+      fields: { title: "Miscite Only Tombstone" },
+    });
+    env.seedCollectionItems(colA, misciteOnlyTomb.id);
+
+    // 3. HTTP 410 on PUT for item in personal + colA -> detach only, DO NOT trash!
+    const personal410 = env.addItem({
+      key: "P410_003",
+      dateModified: "2026-06-01 11:30:00",
+      fields: { title: "Personal 410 Item" },
+    });
+    env.seedCollectionItems(colA, personal410.id);
+    env.seedCollectionItems(personal, personal410.id);
+
+    // 4. HTTP 410 on extraFetchIds (retryPullIds) for item in personal + colA -> detach only!
+    const personalRetry410 = env.addItem({
+      key: "PR410_04",
+      fields: { title: "Personal Retry 410" },
+    });
+    env.seedCollectionItems(colA, personalRetry410.id);
+    env.seedCollectionItems(personal, personalRetry410.id);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("collectionKeyMap", JSON.stringify({ m10: "COLA0010" }));
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({
+        m1: "PTOMB001",
+        m2: "MTOMB002",
+        m3: "P410_003",
+        m4: "PR410_04",
+      }),
+    );
+    env.setPref("retryPullIds", JSON.stringify([4]));
+
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "ProjectA",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [],
+        deleted_items: [
+          {
+            id: 1,
+            zotero_item_key: "PTOMB001",
+            deleted_at: "2026-06-01T11:00:00Z",
+          },
+          {
+            id: 2,
+            zotero_item_key: "MTOMB002",
+            deleted_at: "2026-06-01T11:00:00Z",
+          },
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      getItem: async (id: number) => {
+        if (id === 4) {
+          const err = new Error("HTTP 410") as Error & { status: number };
+          err.status = 410;
+          throw err;
+        }
+        return {
+          data: makeServerItem({ id }),
+          server_time: "2026-06-01T12:00:00Z",
+          has_more: false,
+        };
+      },
+      updateItem: async (id: number) => {
+        if (id === 3) {
+          const err = new Error("HTTP 410") as Error & { status: number };
+          err.status = 410;
+          throw err;
+        }
+        return {
+          data: makeServerItem({ id }),
+          server_time: "2026-06-01T12:00:00Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    // Personal items preserved alive in `personal`, cleanly detached from miscite.review!
+    assert.equal(personalTomb.deleted, false);
+    assert.equal(personal.hasItem(personalTomb.id), true);
+    assert.equal(colA.hasItem(personalTomb.id), false);
+    assert.equal(root.hasItem(personalTomb.id), false);
+
+    assert.equal(personal410.deleted, false);
+    assert.equal(personal.hasItem(personal410.id), true);
+    assert.equal(colA.hasItem(personal410.id), false);
+
+    assert.equal(personalRetry410.deleted, false);
+    assert.equal(personal.hasItem(personalRetry410.id), true);
+    assert.equal(colA.hasItem(personalRetry410.id), false);
+
+    // Miscite-only item was trashed cleanly
+    assert.equal(misciteOnlyTomb.deleted, true);
+    assert.deepEqual(getKeyMap("itemKeyMap"), {});
+  });
+
+  it("guards unmapped miscite.review subcollections from falling back to Unfiled and records pendingZoteroColKeys on POST /collections 409", async () => {
+    env.zoteroSyncUserID = 12345;
+    env.zoteroSyncUsername = "researcher";
+    const root = env.collections.get(rootColId)!;
+    const unfiled = env.addCollection({
+      key: "UNF00001",
+      name: "Unfiled",
+      parentKey: root.key,
+    });
+    const colA = env.addCollection({
+      key: "COLA0010",
+      name: "ColA",
+      parentKey: root.key,
+    });
+    // Local unmapped folder whose POST /collections returns 409 awaiting winner COL_WIN_50
+    const colPending = env.addCollection({
+      key: "COL_LOCB",
+      name: "ColNew",
+      parentKey: root.key,
+    });
+
+    const mappedItem = env.addItem({
+      key: "GUARD001",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Moved To Unmapped Folder" },
+    });
+    const unmappedItem = env.addItem({
+      key: "GUARD002",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "New Item In Unmapped Folder" },
+    });
+    env.seedCollectionItems(colPending, [mappedItem.id, unmappedItem.id]);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref(
+      "collectionKeyMap",
+      JSON.stringify({ m1: "UNF00001", m10: "COLA0010" }),
+    );
+    env.setPref("itemKeyMap", JSON.stringify({ m100: "GUARD001" }));
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m100: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [10],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+          inMisciteSubtree: true,
+        },
+      }),
+    );
+
+    const putCalls: UpdateItemRequest[] = [];
+    let postItemCalls = 0;
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({
+            id: 1,
+            name: "Unfiled",
+            zotero_collection_key: "UNF00001",
+          }),
+          makeServerCollection({
+            id: 10,
+            name: "ColA",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      createCollection: async () => {
+        const err = new Error("HTTP 409") as Error & {
+          status: number;
+          body: Record<string, unknown>;
+        };
+        err.status = 409;
+        err.body = {
+          detail: "Collection already bound",
+          existing_zotero_collection_key: "COL_WIN5",
+          data: makeServerCollection({
+            id: 50,
+            name: "ColNew",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COL_WIN5",
+          }),
+        };
+        throw err;
+      },
+      updateItem: async (_id: number, fields: UpdateItemRequest) => {
+        putCalls.push(fields);
+        return {
+          data: makeServerItem({ id: 100, collection_ids: [10] }),
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+      createItem: async () => {
+        postItemCalls++;
+        return {
+          data: makeServerItem({ id: 101, collection_ids: [1] }),
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    // POST /collections 409 recorded pendingZoteroColKeys
+    assert.deepEqual(getPendingZoteroColKeys(), { m50: "COL_WIN5" });
+    // Neither mapped nor unmapped item pushed collection_ids: [] -> Unfiled!
+    assert.deepEqual(putCalls, []);
+    assert.equal(postItemCalls, 0);
+    assert.equal(unfiled.hasItem(mappedItem.id), false);
+    assert.equal(unfiled.hasItem(unmappedItem.id), false);
+    assert.equal(colPending.hasItem(mappedItem.id), true);
+    assert.equal(colA.hasItem(mappedItem.id), false);
+  });
+
+  it("skips redundant PUT /items/{id} on file-only syncs, ignores missing-on-disk attachments, and preserves server files when deleting 1 of 2 duplicate local attachments", async () => {
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "COLA0010",
+      name: "Papers",
+      parentKey: root.key,
+    });
+
+    // Item 1: unchanged metadata/collections + absent on-disk PDF -> 0 PUTs, 0 uploads!
+    const missingAtt = env.addItem({
+      key: "ATT_MISS1",
+      itemType: "attachment",
+      filePath: "/zotero/missing-on-disk.pdf",
+      attachmentFilename: "missing-on-disk.pdf",
+      dateModified: "2026-06-01 10:00:00",
+    });
+    const itemMissing = env.addItem({
+      key: "ITEM_M01",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "On-Demand Attachment Paper" },
+      attachments: [missingAtt.id],
+    });
+
+    // Item 2: unchanged metadata/collections + brand-new readable PDF -> uploads file directly with 0 PUT /items/{id}!
+    const newPdfBytes = new TextEncoder().encode("%PDF-1.7 brand new");
+    env.files.set("/zotero/new.pdf", newPdfBytes);
+    const newAtt = env.addItem({
+      key: "ATT_NEW2",
+      itemType: "attachment",
+      filePath: "/zotero/new.pdf",
+      attachmentFilename: "new.pdf",
+      dateModified: "2026-06-01 10:00:00",
+    });
+    const itemNewFile = env.addItem({
+      key: "ITEM_F02",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "File Only Upload Paper" },
+      attachments: [newAtt.id],
+    });
+
+    // Item 3: 2 duplicate local attachments bound to m70; 1 trashed, 1 still live -> must NOT delete m70!
+    const dupTrashed = env.addItem({
+      key: "ATT_DUP_T",
+      itemType: "attachment",
+      deleted: true,
+    });
+    const dupLive = env.addItem({
+      key: "ATT_DUP_L",
+      itemType: "attachment",
+      deleted: false,
+    });
+    const itemDupAtt = env.addItem({
+      key: "ITEM_D03",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Duplicate Attachment Item" },
+      attachments: [dupTrashed.id, dupLive.id],
+    });
+
+    env.seedCollectionItems(colA, [
+      itemMissing.id,
+      itemNewFile.id,
+      itemDupAtt.id,
+    ]);
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("collectionKeyMap", JSON.stringify({ m10: "COLA0010" }));
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({ m1: "ITEM_M01", m2: "ITEM_F02", m3: "ITEM_D03" }),
+    );
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m1: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [10],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+          inMisciteSubtree: true,
+        },
+        m2: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [10],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+          inMisciteSubtree: true,
+        },
+        m3: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [10],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+          inMisciteSubtree: true,
+        },
+      }),
+    );
+    setFileKeyMap({
+      m70: {
+        key: "ATT_DUP_T",
+        sha256: sha256Of("dup"),
+        extraKeys: ["ATT_DUP_L"],
+      },
+    });
+
+    const putIds: number[] = [];
+    const uploadedItemIds: number[] = [];
+    const deletedFileIds: number[] = [];
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Papers",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number) => {
+        putIds.push(id);
+        return {
+          data: makeServerItem({ id, collection_ids: [10] }),
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+      uploadFile: async (
+        itemId: number,
+        filename: string,
+        _ct: string,
+        data: Uint8Array,
+      ) => {
+        uploadedItemIds.push(itemId);
+        return {
+          data: {
+            id: 80,
+            item_id: itemId,
+            filename,
+            content_type: "application/pdf",
+            file_size: data.byteLength,
+            sha256: sha256Of(data),
+            source: "upload",
+            created_at: "2026-06-01T12:00:01Z",
+          },
+          item_updated_at: "2026-06-01T12:00:01Z",
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+      deleteFile: async (id: number) => {
+        deletedFileIds.push(id);
+        return { ok: true, server_time: "2026-06-01T12:00:01Z" };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+
+    assert.equal(res.errors, 0);
+    // Zero redundant PUT /items/{id} calls!
+    assert.deepEqual(putIds, []);
+    // Only item 2's readable new PDF uploaded directly
+    assert.deepEqual(uploadedItemIds, [2]);
+    // Server file m70 NOT deleted because ATT_DUP_L is still live; dead key pruned cleanly!
+    assert.deepEqual(deletedFileIds, []);
+    assert.deepEqual(getFileEntryKeys(getFileKeyMap()["m70"]), ["ATT_DUP_L"]);
+  });
+
+  it("resolves conflicting_item_id 409s, suppresses repeating deferred 409 POSTs, and advances lastSyncTime cleanly", async () => {
+    env.zoteroSyncUserID = 12345;
+    env.zoteroSyncUsername = "researcher";
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "COLA0010",
+      name: "Project",
+      parentKey: root.key,
+    });
+
+    // Item A: stale map m9413 whose PUT hits 409 with conflicting_item_id=888 (no data)
+    const itemConf = env.addItem({
+      key: "CONF0888",
+      dateModified: "2026-06-01 11:30:00",
+      fields: { title: "Cross-Mapped Item" },
+    });
+    // Item B: unmapped local duplicate whose POST hits 409 with winner WIN_KEY9 not yet arrived via Zotero Sync
+    const itemDup = env.addItem({
+      key: "LOCDUP02",
+      dateModified: "2026-06-01 11:30:00",
+      fields: { title: "Deferred Duplicate Item" },
+    });
+    env.seedCollectionItems(colA, [itemConf.id, itemDup.id]);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("collectionKeyMap", JSON.stringify({ m10: "COLA0010" }));
+    env.setPref("itemKeyMap", JSON.stringify({ m9413: "CONF0888" }));
+
+    let postCount = 0;
+    const api1 = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      updateItem: async (id: number) => {
+        if (id === 9413) {
+          const err = new Error("HTTP 409") as Error & {
+            status: number;
+            body: Record<string, unknown>;
+          };
+          err.status = 409;
+          err.body = {
+            detail: "Another library item already uses this Zotero key.",
+            conflicting_item_id: 888,
+            existing_zotero_item_key: "CONF0888",
+          };
+          throw err;
+        }
+        return {
+          data: makeServerItem({ id, collection_ids: [10] }),
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+      getItem: async (id: number) => ({
+        data: makeServerItem({
+          id,
+          title: "Cross-Mapped Item",
+          zotero_item_key: "CONF0888",
+          collection_ids: [10],
+          updated_at: "2026-06-01T11:00:00Z",
+          collections_updated_at: "2026-06-01T11:00:00Z",
+        }),
+        server_time: "2026-06-01T12:00:01Z",
+        has_more: false,
+      }),
+      createItem: async () => {
+        postCount++;
+        const err = new Error("HTTP 409") as Error & {
+          status: number;
+          body: Record<string, unknown>;
+        };
+        err.status = 409;
+        err.body = {
+          detail: "Library item is already linked to another Zotero key.",
+          existing_zotero_item_key: "WIN_KEY9",
+          data: makeServerItem({
+            id: 777,
+            title: "Deferred Duplicate Item",
+            zotero_item_key: "WIN_KEY9",
+            collection_ids: [10],
+          }),
+        };
+        throw err;
+      },
+    });
+
+    const engine = new SyncEngine();
+    const r1 = await engine.sync(api1);
+    assert.equal(r1.errors, 0);
+    // m9413 rebound to m888!
+    assert.equal(getKeyMap("itemKeyMap")["m9413"], undefined);
+    assert.equal(getKeyMap("itemKeyMap")["m888"], "CONF0888");
+    // LOCDUP02 deferred without error; lastSyncTime advanced cleanly!
+    assert.deepEqual(getPendingZoteroKeys(), { m777: "WIN_KEY9" });
+    assert.deepEqual(getDeferredConflictKeys(), {
+      LOCDUP02: { mapKey: "m777", winnerKey: "WIN_KEY9" },
+    });
+    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:00:00Z");
+    assert.equal(postCount, 1);
+
+    // Cycle 2 (5 min later, WIN_KEY9 still in flight): ZERO repeat POST /items -> 409!
+    const api2 = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:05:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [],
+        server_time: "2026-06-01T12:05:00Z",
+        has_more: false,
+      }),
+      createItem: async () => {
+        postCount++;
+        throw new Error("should not repeat POST /items while deferred");
+      },
+    });
+    const r2 = await engine.sync(api2);
+    assert.equal(r2.errors, 0);
+    assert.equal(postCount, 1);
+    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:05:00Z");
+
+    // Cycle 3: WIN_KEY9 arrives via Zotero Sync -> links m777, cleans up superseded LOCDUP02!
+    const winnerArrived = env.addItem({
+      key: "WIN_KEY9",
+      dateModified: "2026-06-01 11:00:00",
+      fields: { title: "Deferred Duplicate Item" },
+    });
+    env.seedCollectionItems(colA, winnerArrived.id);
+    const api3 = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:10:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [],
+        server_time: "2026-06-01T12:10:00Z",
+        has_more: false,
+      }),
+      getItem: async (id: number) => ({
+        data: makeServerItem({
+          id,
+          title: "Deferred Duplicate Item",
+          zotero_item_key: "WIN_KEY9",
+          collection_ids: [10],
+          updated_at: "2026-06-01T11:00:00Z",
+          collections_updated_at: "2026-06-01T11:00:00Z",
+        }),
+        server_time: "2026-06-01T12:10:00Z",
+        has_more: false,
+      }),
+    });
+    const r3 = await engine.sync(api3);
+    assert.equal(r3.errors, 0);
+    assert.equal(getKeyMap("itemKeyMap")["m777"], "WIN_KEY9");
+    assert.equal(itemDup.deleted, true);
+    assert.deepEqual(getPendingZoteroKeys(), {});
+    assert.deepEqual(getDeferredConflictKeys(), {});
+    assert.equal(env.getPref("lastSyncTime"), "2026-06-01T12:10:00Z");
+  });
+
+  it("force-relinks single-PC 409 conflicts when Zotero Sync is not configured", async () => {
+    env.zoteroSyncUserID = 0;
+    env.zoteroSyncUsername = "";
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "COLA0010",
+      name: "Project",
+      parentKey: root.key,
+    });
+    const localItem = env.addItem({
+      key: "SINGLE01",
+      dateModified: "2026-06-01 11:30:00",
+      fields: { title: "Single PC Item" },
+    });
+    env.seedCollectionItems(colA, localItem.id);
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("collectionKeyMap", JSON.stringify({ m10: "COLA0010" }));
+
+    const relinkPayloads: UpdateItemRequest[] = [];
+    const api = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      createItem: async () => {
+        const err = new Error("HTTP 409") as Error & {
+          status: number;
+          body: Record<string, unknown>;
+        };
+        err.status = 409;
+        err.body = {
+          detail: "Library item is already linked to another Zotero key.",
+          existing_zotero_item_key: "OLDPC999",
+          data: makeServerItem({
+            id: 555,
+            title: "Single PC Item",
+            zotero_item_key: "OLDPC999",
+            collection_ids: [10],
+          }),
+        };
+        throw err;
+      },
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        relinkPayloads.push(fields);
+        return {
+          data: makeServerItem({
+            id,
+            title: "Single PC Item",
+            zotero_item_key: "SINGLE01",
+            collection_ids: [10],
+            updated_at: "2026-06-01T12:00:01Z",
+            collections_updated_at: "2026-06-01T12:00:01Z",
+          }),
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const res = await engine.sync(api);
+    assert.equal(res.errors, 0);
+    assert.equal(relinkPayloads.length, 1);
+    assert.equal(relinkPayloads[0].force_relink, true);
+    assert.equal(relinkPayloads[0].zotero_item_key, "SINGLE01");
+    assert.equal(getKeyMap("itemKeyMap")["m555"], "SINGLE01");
+    assert.deepEqual(getDeferredConflictKeys(), {});
+    assert.equal(root.hasItem(localItem.id), false);
+    assert.equal(colA.hasItem(localItem.id), true);
+  });
+
+  it("prunes stale fileKeyMap entries on Phase 4 410 detach and Phase 1 404 delete so re-adding the personal item uploads its PDF cleanly", async () => {
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "COLA0010",
+      name: "Project",
+      parentKey: root.key,
+    });
+    const personalCol = env.addCollection({
+      key: "PERS0001",
+      name: "My Personal Folder",
+    });
+
+    const pdfBytes = new TextEncoder().encode("%PDF-1.7 personal copy");
+    const pdfHash = sha256Of(pdfBytes);
+    env.files.set("/zotero/personal.pdf", pdfBytes);
+    const att1 = env.addItem({
+      key: "ATT_P410",
+      itemType: "attachment",
+      filePath: "/zotero/personal.pdf",
+      attachmentFilename: "personal.pdf",
+      dateModified: "2026-06-01 10:00:00",
+    });
+    const itemPersonal = env.addItem({
+      key: "ITEM_P410",
+      dateModified: "2026-06-01 11:30:00",
+      fields: { title: "Detached Then Re-Added Paper" },
+      attachments: [att1.id],
+    });
+    env.seedCollectionItems(colA, itemPersonal.id);
+    env.seedCollectionItems(personalCol, itemPersonal.id);
+
+    // Second item: moved out of miscite.review -> Phase 1 DELETE returns 404
+    const att2 = env.addItem({
+      key: "ATT_P404",
+      itemType: "attachment",
+      filePath: "/zotero/personal.pdf",
+      attachmentFilename: "gone.pdf",
+    });
+    const itemGone = env.addItem({
+      key: "ITEM_P404",
+      dateModified: "2026-06-01 10:00:00",
+      fields: { title: "Already Gone On Server" },
+      attachments: [att2.id],
+    });
+    env.seedCollectionItems(personalCol, itemGone.id);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("collectionKeyMap", JSON.stringify({ m10: "COLA0010" }));
+    env.setPref(
+      "itemKeyMap",
+      JSON.stringify({ m55: "ITEM_P410", m56: "ITEM_P404" }),
+    );
+    env.setPref(
+      "itemSyncSnapshot",
+      JSON.stringify({
+        m55: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [10],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+          inMisciteSubtree: true,
+        },
+        m56: {
+          serverUpdatedAt: "2026-06-01T10:00:00Z",
+          serverCollectionsUpdatedAt: "2026-06-01T10:00:00Z",
+          collectionIds: [10],
+          localModifiedMs: Date.parse("2026-06-01T10:00:00Z"),
+          populatedFields: [],
+          inRoot: true,
+          inMisciteSubtree: true,
+        },
+      }),
+    );
+    setFileKeyMap({
+      m550: { key: "ATT_P410", sha256: pdfHash },
+      m560: { key: "ATT_P404", sha256: pdfHash },
+    });
+
+    const api1 = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      deleteItem: async (id: number) => {
+        if (id === 56) {
+          const err = new Error("HTTP 404") as Error & { status: number };
+          err.status = 404;
+          throw err;
+        }
+        return { ok: true, server_time: "2026-06-01T12:00:00Z" };
+      },
+      updateItem: async (id: number) => {
+        if (id === 55) {
+          const err = new Error("HTTP 410") as Error & { status: number };
+          err.status = 410;
+          throw err;
+        }
+        return {
+          data: makeServerItem({ id, collection_ids: [10] }),
+          server_time: "2026-06-01T12:00:00Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const r1 = await engine.sync(api1);
+    assert.equal(r1.errors, 0);
+    // ITEM_P410 detached from ColA, preserved in PersonalCol, AND fileKeyMap pruned!
+    assert.equal(itemPersonal.deleted, false);
+    assert.equal(colA.hasItem(itemPersonal.id), false);
+    assert.equal(personalCol.hasItem(itemPersonal.id), true);
+    assert.equal(getFileKeyMap()["m550"], undefined);
+    // Phase 1 404 delete ALSO pruned fileKeyMap["m560"]!
+    assert.equal(getFileKeyMap()["m560"], undefined);
+
+    // Cycle 2: User drags ITEM_P410 back into ColA -> creates m200 AND uploads ATT_P1!
+    env.seedCollectionItems(colA, itemPersonal.id);
+    const uploadedFilenames: string[] = [];
+    const api2 = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:05:00Z",
+        has_more: false,
+      }),
+      createItem: async () => ({
+        data: makeServerItem({
+          id: 200,
+          title: "Detached Then Re-Added Paper",
+          zotero_item_key: "ITEM_P410",
+          collection_ids: [10],
+          updated_at: "2026-06-01T12:05:01Z",
+          collections_updated_at: "2026-06-01T12:05:01Z",
+        }),
+        server_time: "2026-06-01T12:05:01Z",
+        has_more: false,
+      }),
+      uploadFile: async (
+        itemId: number,
+        filename: string,
+        _ct: string,
+        data: Uint8Array,
+      ) => {
+        uploadedFilenames.push(filename);
+        return {
+          data: {
+            id: 999,
+            item_id: itemId,
+            filename,
+            content_type: "application/pdf",
+            file_size: data.byteLength,
+            sha256: sha256Of(data),
+            source: "upload",
+            created_at: "2026-06-01T12:05:02Z",
+          },
+          item_updated_at: "2026-06-01T12:05:02Z",
+          server_time: "2026-06-01T12:05:02Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const r2 = await engine.sync(api2);
+    assert.equal(r2.errors, 0);
+    assert.equal(getKeyMap("itemKeyMap")["m200"], "ITEM_P410");
+    assert.deepEqual(uploadedFilenames, ["personal.pdf"]);
+    assert.deepEqual(getFileEntryKeys(getFileKeyMap()["m999"]), ["ATT_P410"]);
+  });
+
+  it("syncs 409 Case A winner collections and snapshot immediately without wiping server collections to Unfiled on next cycle", async () => {
+    const root = env.collections.get(rootColId)!;
+    const colA = env.addCollection({
+      key: "COLA0010",
+      name: "Project",
+      parentKey: root.key,
+    });
+    const personalCol = env.addCollection({
+      key: "PERS0001",
+      name: "Personal Shelf",
+    });
+
+    // Winner lives outside miscite.review (not in ColA yet), with stale local title
+    const winner = env.addItem({
+      key: "WIN_LIVE",
+      dateModified: "2026-06-01 08:00:00",
+      fields: { title: "Older Local Title" },
+    });
+    env.seedCollectionItems(personalCol, winner.id);
+
+    // Unmapped duplicate in ColA with a stale attachment mapping
+    const dupAtt = env.addItem({
+      key: "ATT_DUP88",
+      itemType: "attachment",
+    });
+    const dupItem = env.addItem({
+      key: "DUP_COL1",
+      dateModified: "2026-06-01 11:30:00",
+      fields: { title: "Canonical Server Title" },
+      attachments: [dupAtt.id],
+    });
+    env.seedCollectionItems(colA, dupItem.id);
+
+    env.setPref("lastSyncTime", "2026-06-01T10:00:00Z");
+    env.setPref("pushWatermark", "2026-06-01T10:00:00.000Z");
+    env.setPref("collectionKeyMap", JSON.stringify({ m10: "COLA0010" }));
+    setFileKeyMap({
+      m88: { key: "ATT_DUP88", sha256: sha256Of("dup") },
+    });
+
+    const serverWinner = makeServerItem({
+      id: 777,
+      title: "Canonical Server Title",
+      notes: "Server Note",
+      zotero_item_key: "WIN_LIVE",
+      collection_ids: [10],
+      updated_at: "2026-06-01T09:00:00Z",
+      collections_updated_at: "2026-06-01T09:00:00Z",
+    });
+
+    const putPayloads: Array<{ id: number; fields: UpdateItemRequest }> = [];
+    const api1 = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      createItem: async () => {
+        const err = new Error("HTTP 409") as Error & {
+          status: number;
+          body: Record<string, unknown>;
+        };
+        err.status = 409;
+        err.body = {
+          detail: "Library item is already linked to another Zotero key.",
+          existing_zotero_item_key: "WIN_LIVE",
+          data: serverWinner,
+        };
+        throw err;
+      },
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        putPayloads.push({ id, fields });
+        return {
+          data: serverWinner,
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const engine = new SyncEngine();
+    const r1 = await engine.sync(api1);
+    assert.equal(r1.errors, 0);
+    assert.equal(getKeyMap("itemKeyMap")["m777"], "WIN_LIVE");
+    // Duplicate cleaned up + stale file mapping pruned
+    assert.equal(dupItem.deleted, true);
+    assert.equal(getFileKeyMap()["m88"], undefined);
+    // Winner immediately placed into ColA (no hidden rootCol), personal shelf intact
+    assert.equal(colA.hasItem(winner.id), true);
+    assert.equal(personalCol.hasItem(winner.id), true);
+    assert.equal(root.hasItem(winner.id), false);
+    assert.deepEqual(getItemSyncSnapshot()["m777"]?.collectionIds, [10]);
+    assert.deepEqual(getRetryPullIds(), [777]);
+    assert.deepEqual(putPayloads, []);
+
+    // Cycle 2: retryPullIds fetches m777, updates metadata/notes, and sends ZERO PUTs!
+    const api2 = makeStubApi({
+      listCollections: async () => ({
+        data: [
+          makeServerCollection({ id: 1, name: "Unfiled" }),
+          makeServerCollection({
+            id: 10,
+            name: "Project",
+            is_default: false,
+            is_system: false,
+            zotero_collection_key: "COLA0010",
+          }),
+        ],
+        server_time: "2026-06-01T12:05:00Z",
+        has_more: false,
+      }),
+      listItems: async () => ({
+        data: [],
+        server_time: "2026-06-01T12:05:00Z",
+        has_more: false,
+      }),
+      getItem: async (id: number) => {
+        assert.equal(id, 777);
+        return {
+          data: serverWinner,
+          server_time: "2026-06-01T12:05:00Z",
+          has_more: false,
+        };
+      },
+      updateItem: async (id: number, fields: UpdateItemRequest) => {
+        putPayloads.push({ id, fields });
+        return {
+          data: serverWinner,
+          server_time: "2026-06-01T12:05:01Z",
+          has_more: false,
+        };
+      },
+    });
+
+    const r2 = await engine.sync(api2);
+    assert.equal(r2.errors, 0);
+    assert.equal(winner.getField("title"), "Canonical Server Title");
+    assert.equal(colA.hasItem(winner.id), true);
+    assert.equal(personalCol.hasItem(winner.id), true);
+    assert.equal(root.hasItem(winner.id), false);
+    assert.deepEqual(getRetryPullIds(), []);
+    assert.deepEqual(putPayloads, []);
   });
 });

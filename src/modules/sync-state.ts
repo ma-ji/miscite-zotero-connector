@@ -9,6 +9,8 @@ export interface KeyMap {
 export interface FileKeyMapRecord {
   key: string;
   sha256?: string | null;
+  /** Additional duplicate local attachment keys on the same item matching this server file. */
+  extraKeys?: string[];
 }
 
 export type FileKeyMapEntry = string | FileKeyMapRecord;
@@ -39,11 +41,20 @@ export interface ItemSyncSnapshotEntry {
   localModifiedMs: number;
   /** Sorted clearable field names that were non-empty at last sync. */
   populatedFields: string[];
-  /** Whether the item was in the root "miscite.review" collection at last sync. */
+  /** Whether the item was inside the miscite.review subtree at last sync (legacy alias for inMisciteSubtree). */
   inRoot: boolean;
+  /** Whether the item belonged to the miscite.review subtree (root or any subcollection) at last sync. */
+  inMisciteSubtree?: boolean;
   /** Whether the item belonged to server-managed "Own publications" at last sync. */
   isOwnPublication?: boolean;
 }
+
+export interface DeferredConflictEntry {
+  mapKey: string;
+  winnerKey: string;
+}
+
+export type DeferredConflictMap = Record<string, DeferredConflictEntry>;
 
 export type ItemSyncSnapshotMap = Record<string, ItemSyncSnapshotEntry>;
 
@@ -142,6 +153,27 @@ export function getFileEntryKey(
   return null;
 }
 
+export function getFileEntryKeys(entry: FileKeyMapEntry | undefined): string[] {
+  if (!entry) return [];
+  if (typeof entry === "string") return entry ? [entry] : [];
+  if (typeof entry !== "object") return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: unknown): void => {
+    if (typeof raw !== "string" || !raw) return;
+    if (seen.has(raw)) return;
+    seen.add(raw);
+    out.push(raw);
+  };
+  add(entry.key);
+  if (Array.isArray(entry.extraKeys)) {
+    for (const k of entry.extraKeys) {
+      add(k);
+    }
+  }
+  return out;
+}
+
 export function getFileEntrySha256(
   entry: FileKeyMapEntry | undefined,
 ): string | null {
@@ -226,7 +258,8 @@ export function getItemSyncSnapshot(): ItemSyncSnapshotMap {
               (f): f is string => typeof f === "string" && f.length > 0,
             )
           : [],
-        inRoot: Boolean(entry.inRoot),
+        inRoot: Boolean(entry.inMisciteSubtree ?? entry.inRoot),
+        inMisciteSubtree: Boolean(entry.inMisciteSubtree ?? entry.inRoot),
         isOwnPublication: Boolean(entry.isOwnPublication),
       };
     }
@@ -309,6 +342,39 @@ export function getPendingZoteroColKeys(): Record<string, string> {
 
 export function setPendingZoteroColKeys(map: Record<string, string>): void {
   setPref("pendingZoteroColKeys", JSON.stringify(map));
+}
+
+export function getDeferredConflictKeys(): DeferredConflictMap {
+  const raw = getPref("deferredConflictKeys");
+  try {
+    const parsed = JSON.parse(raw || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: DeferredConflictMap = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const normKey = normalizeZoteroKey(k);
+      if (!normKey || !v || typeof v !== "object" || Array.isArray(v)) {
+        continue;
+      }
+      const rec = v as Partial<DeferredConflictEntry>;
+      const mapKey =
+        typeof rec.mapKey === "string" && rec.mapKey.startsWith("m")
+          ? rec.mapKey
+          : "";
+      const winnerKey = normalizeZoteroKey(rec.winnerKey);
+      if (mapKey && winnerKey) {
+        out[normKey] = { mapKey, winnerKey };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function setDeferredConflictKeys(map: DeferredConflictMap): void {
+  setPref("deferredConflictKeys", JSON.stringify(map));
 }
 
 export function getRestoredItemKeys(): string[] {
@@ -506,8 +572,7 @@ function buildReverseMap(prefName: KeyMapPref): Record<string, string> {
     const fileMap = getFileKeyMap();
     const reverseByValue: Record<string, string> = {};
     for (const [mk, entry] of Object.entries(fileMap)) {
-      const k = getFileEntryKey(entry);
-      if (k) {
+      for (const k of getFileEntryKeys(entry)) {
         reverseByValue[k] = mk;
         reverseByValue[normalizeZoteroKey(k)] = mk;
       }

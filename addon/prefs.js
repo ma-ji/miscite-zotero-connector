@@ -11,6 +11,7 @@ pref("itemSyncSnapshot", "{}");
 pref("collectionSyncSnapshot", "{}");
 pref("pendingZoteroKeys", "{}");
 pref("pendingZoteroColKeys", "{}");
+pref("deferredConflictKeys", "{}");
 pref("restoredItemKeys", "[]");
 pref("fileKeyMap", "{}");
 pref("noteKeyMap", "{}");

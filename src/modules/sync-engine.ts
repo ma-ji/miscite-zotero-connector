@@ -44,10 +44,12 @@ import {
 import {
   getCollectionMetaMap,
   getCollectionSyncSnapshot,
+  getDeferredConflictKeys,
   getDeleteQueue,
   getDirtyCollectionItemKeys,
   getDirtyCollectionItemTimes,
-  getFileEntryKey,
+  getFileEntryKeys,
+  getFileEntrySha256,
   getFileKeyMap,
   getItemSyncSnapshot,
   getKeyMap,
@@ -63,6 +65,7 @@ import {
   registerCollectionIdKey,
   setCollectionMetaMap,
   setCollectionSyncSnapshot,
+  setDeferredConflictKeys,
   setDirtyCollectionItemKeys,
   setDirtyCollectionItemTimes,
   setFileKeyMap,
@@ -79,6 +82,7 @@ import {
   type CollectionMeta,
   type CollectionMetaMap,
   type DeleteQueueEntry,
+  type FileKeyMap,
   type ItemSyncSnapshotMap,
   type KeyMap,
 } from "./sync-state";
@@ -679,6 +683,290 @@ export class SyncEngine {
     return false;
   }
 
+  /**
+   * True if `zItem` belongs to at least one non-deleted subcollection inside
+   * the `miscite.review` subtree (excluding direct membership in `rootCol`).
+   */
+  private _hasNonRootMisciteCollection(
+    zItem: Zotero.Item,
+    rootColId: number,
+    rootColKey: string,
+    libraryID: number,
+  ): boolean {
+    for (const colId of zItem.getCollections()) {
+      if (colId === rootColId) continue;
+      if (
+        this._isCollectionInMisciteSubtree(
+          colId,
+          rootColId,
+          rootColKey,
+          libraryID,
+        )
+      ) {
+        const col = Zotero.Collections.get(colId);
+        if (col && !(col as any).deleted) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * True if `zItem` belongs to at least one non-deleted personal Zotero
+   * collection OUTSIDE the `miscite.review` subtree.
+   */
+  private _hasOutsidePersonalCollection(
+    zItem: Zotero.Item,
+    rootColId: number,
+    rootColKey: string,
+    libraryID: number,
+  ): boolean {
+    for (const colId of zItem.getCollections()) {
+      if (colId === rootColId) continue;
+      if (
+        !this._isCollectionInMisciteSubtree(
+          colId,
+          rootColId,
+          rootColKey,
+          libraryID,
+        )
+      ) {
+        const col = Zotero.Collections.get(colId);
+        if (col && !(col as any).deleted) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * True if `zItem` belongs to a non-deleted collection inside `miscite.review`
+   * (excluding `rootCol`) that has NO mapped ancestor in `collectionKeyMap`
+   * (e.g. a newly created folder whose push failed, deferred on 409, or was
+   * rejected). Used by Phase 4 to avoid pushing `collection_ids: []` -> Unfiled.
+   */
+  private _hasUnmappedCustomMisciteCollection(
+    zItem: Zotero.Item,
+    rootColId: number,
+    rootColKey: string,
+    libraryID: number,
+  ): boolean {
+    const reverseMap = this._getReverseCollectionMap(libraryID);
+    for (const colId of zItem.getCollections()) {
+      if (colId === rootColId) continue;
+      if (
+        !this._isCollectionInMisciteSubtree(
+          colId,
+          rootColId,
+          rootColKey,
+          libraryID,
+        )
+      ) {
+        continue;
+      }
+      let currentCol: Zotero.Collection | false | undefined =
+        Zotero.Collections.get(colId);
+      if (!currentCol || (currentCol as any).deleted) continue;
+
+      const visited = new Set<number>();
+      let resolvedMk: string | undefined;
+      while (currentCol && !visited.has(currentCol.id)) {
+        visited.add(currentCol.id);
+        const mk = reverseMap.get(currentCol.id);
+        if (mk) {
+          resolvedMk = mk;
+          break;
+        }
+        if (!currentCol.parentKey || currentCol.parentKey === rootColKey) {
+          break;
+        }
+        currentCol = Zotero.Collections.getByLibraryAndKey(
+          libraryID,
+          currentCol.parentKey,
+        );
+      }
+      if (!resolvedMk) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Apply a server-side item deletion locally without destroying items that
+   * also live in outside personal Zotero collections:
+   * - If `zItem` belongs to any collection outside `miscite.review`, remove it
+   *   from `rootCol` and all `miscite.review` subcollections only (preserving
+   *   the personal Zotero item across both computers).
+   * - Otherwise move `zItem` to Zotero Trash via `Zotero.Items.trashTx`.
+   */
+  private async _applyServerItemDeletionLocally(
+    zItem: Zotero.Item,
+    rootColId: number,
+    rootColKey: string,
+    libraryID: number,
+  ): Promise<"detached" | "trashed"> {
+    setSuppressDeleteNotifier(true);
+    try {
+      if (
+        this._hasOutsidePersonalCollection(
+          zItem,
+          rootColId,
+          rootColKey,
+          libraryID,
+        )
+      ) {
+        let changed = false;
+        for (const colId of zItem.getCollections()) {
+          if (
+            this._isCollectionInMisciteSubtree(
+              colId,
+              rootColId,
+              rootColKey,
+              libraryID,
+            )
+          ) {
+            zItem.removeFromCollection(colId);
+            changed = true;
+          }
+        }
+        if (changed) {
+          await zItem.saveTx({ skipDateModifiedUpdate: true });
+        }
+        return "detached";
+      }
+
+      if (typeof Zotero.Items.trashTx === "function") {
+        await Zotero.Items.trashTx([zItem.id]);
+      } else {
+        zItem.deleted = true;
+        await zItem.saveTx();
+      }
+      return "trashed";
+    } finally {
+      setSuppressDeleteNotifier(false);
+    }
+  }
+
+  /**
+   * Prune `fileKeyMap` entries referencing any child attachment of `zItem`
+   * so detached personal items or replaced duplicates never retain stale file
+   * mappings. When `existingFileKeyMap` is omitted, reads and persists
+   * `fileKeyMap` directly if changed; when `mappedFileKeys` is provided, also
+   * removes cleared keys from the in-memory Phase 4 lookup set.
+   */
+  private _clearFileMappingsForItem(
+    zItem: Zotero.Item,
+    existingFileKeyMap?: FileKeyMap,
+    mappedFileKeys?: Set<string>,
+  ): void {
+    const attIds =
+      typeof zItem.getAttachments === "function" ? zItem.getAttachments() : [];
+    if (attIds.length === 0) return;
+
+    const attKeys = new Set<string>();
+    for (const attId of attIds) {
+      const att = Zotero.Items.get(attId);
+      if (att?.key) {
+        attKeys.add(att.key);
+        attKeys.add(normalizeZoteroKey(att.key));
+      }
+    }
+    if (attKeys.size === 0) return;
+
+    const fkMap = existingFileKeyMap ?? getFileKeyMap();
+    let changed = false;
+    for (const [fk, fv] of Object.entries(fkMap)) {
+      const entryKeys = getFileEntryKeys(fv);
+      const remaining = entryKeys.filter(
+        (k) => !attKeys.has(k) && !attKeys.has(normalizeZoteroKey(k)),
+      );
+      if (remaining.length < entryKeys.length) {
+        if (remaining.length === 0) {
+          delete fkMap[fk];
+        } else {
+          const [primary, ...rest] = remaining;
+          const sha = getFileEntrySha256(fv);
+          fkMap[fk] =
+            rest.length > 0
+              ? { key: primary, sha256: sha, extraKeys: rest }
+              : { key: primary, sha256: sha };
+        }
+        changed = true;
+      }
+    }
+    if (mappedFileKeys) {
+      for (const k of attKeys) {
+        mappedFileKeys.delete(k);
+      }
+    }
+    if (changed && !existingFileKeyMap) {
+      setFileKeyMap(fkMap);
+    }
+  }
+
+  /**
+   * Rescue items belonging to a collection subtree about to be erased:
+   * only items with NO surviving non-root collection inside `miscite.review`
+   * are placed into `Unfiled` (matching server `delete_library_collection`,
+   * with `rootCol` as last-resort fallback if `Unfiled` cannot be resolved).
+   */
+  private async _rescueItemsFromErasingCollection(
+    libraryID: number,
+    rootCol: Zotero.Collection | null,
+    rootColId: number,
+    rootColKey: string,
+    erasingCol: Zotero.Collection,
+    candidateItemIds: number[],
+  ): Promise<void> {
+    if (candidateItemIds.length === 0) return;
+
+    const erasingIds = new Set<number>([erasingCol.id]);
+    if (typeof erasingCol.getDescendents === "function") {
+      for (const desc of erasingCol.getDescendents(false, "collection")) {
+        erasingIds.add(desc.id);
+      }
+    }
+
+    const orphanedIds: number[] = [];
+    for (const itemId of candidateItemIds) {
+      const zItem = Zotero.Items.get(itemId);
+      if (!zItem || zItem.deleted) continue;
+      const hasSurvivingSubCol = zItem.getCollections().some((cid) => {
+        if (cid === rootColId || erasingIds.has(cid)) return false;
+        if (
+          !this._isCollectionInMisciteSubtree(
+            cid,
+            rootColId,
+            rootColKey,
+            libraryID,
+          )
+        ) {
+          return false;
+        }
+        const col = Zotero.Collections.get(cid);
+        return Boolean(col && !(col as any).deleted);
+      });
+      if (!hasSurvivingSubCol) {
+        orphanedIds.push(itemId);
+      }
+    }
+    if (orphanedIds.length === 0) return;
+
+    const unfiledId = await this._getUnfiledCollectionId(libraryID);
+    const unfiledCol =
+      unfiledId && !erasingIds.has(unfiledId)
+        ? Zotero.Collections.get(unfiledId)
+        : null;
+    const targetCol =
+      unfiledCol && !(unfiledCol as any).deleted ? unfiledCol : rootCol;
+    if (targetCol) {
+      await this._addItemsToCollection(targetCol, orphanedIds);
+    }
+  }
+
   private _isSystemCollectionMeta(
     mapKey: string,
     metaMap: CollectionMetaMap,
@@ -756,8 +1044,11 @@ export class SyncEngine {
       }
 
       const snap = itemSnapshot[mapKey];
+      const wasInSubtree = Boolean(
+        snap && (snap.inMisciteSubtree ?? snap.inRoot),
+      );
       if (
-        snap?.inRoot === true &&
+        wasInSubtree &&
         rootCol &&
         rootColKey &&
         !(snap.isOwnPublication && snap.collectionIds.length === 0) &&
@@ -791,24 +1082,54 @@ export class SyncEngine {
     }
 
     // 1c. Reconcile fileKeyMap entries for trashed/purged attachments whose
-    //     parent item is NOT being deleted right now.
+    //     parent item is NOT being deleted right now. When a server file maps
+    //     to multiple duplicate local attachments (`extraKeys`), only enqueue
+    //     a server delete if ALL local copies are trashed/missing.
+    let fileKeyMapPruned = false;
     for (const [fileMapKey, entry] of Object.entries(fileKeyMap)) {
       if (!fileMapKey.startsWith("m")) continue;
-      const fKey = getFileEntryKey(entry);
-      if (!fKey) continue;
+      const fKeys = getFileEntryKeys(entry);
+      if (fKeys.length === 0) continue;
       if (
-        deletingItemAttachmentKeys.has(fKey) ||
-        deletingItemAttachmentKeys.has(normalizeZoteroKey(fKey))
+        fKeys.every(
+          (fk) =>
+            deletingItemAttachmentKeys.has(fk) ||
+            deletingItemAttachmentKeys.has(normalizeZoteroKey(fk)),
+        )
       ) {
         continue;
       }
-      const localAtt = Zotero.Items.getByLibraryAndKey(libraryID, fKey);
-      if (localAtt && localAtt.deleted) {
+      const liveKeys: string[] = [];
+      let sawTrashed = false;
+      for (const fk of fKeys) {
+        const localAtt = Zotero.Items.getByLibraryAndKey(libraryID, fk);
+        if (localAtt && !localAtt.deleted) {
+          liveKeys.push(fk);
+        } else if (localAtt && localAtt.deleted) {
+          sawTrashed = true;
+        }
+      }
+      if (liveKeys.length > 0) {
+        if (liveKeys.length < fKeys.length) {
+          const [primary, ...rest] = liveKeys;
+          const sha = getFileEntrySha256(entry);
+          fileKeyMap[fileMapKey] =
+            rest.length > 0
+              ? { key: primary, sha256: sha, extraKeys: rest }
+              : { key: primary, sha256: sha };
+          fileKeyMapPruned = true;
+        }
+        continue;
+      }
+      if (sawTrashed) {
         enqueueWork("file", fileMapKey);
       }
     }
 
     if (worklist.length === 0) {
+      if (fileKeyMapPruned) {
+        setFileKeyMap(fileKeyMap);
+      }
       return { deleted: 0, errors: 0, remoteCollections: null };
     }
 
@@ -853,16 +1174,7 @@ export class SyncEngine {
           if (zKey) {
             const localItem = Zotero.Items.getByLibraryAndKey(libraryID, zKey);
             if (localItem) {
-              for (const attId of localItem.getAttachments()) {
-                const att = Zotero.Items.get(attId);
-                if (att?.key) {
-                  for (const [fk, fv] of Object.entries(fileKeyMap)) {
-                    if (getFileEntryKey(fv) === att.key) {
-                      delete fileKeyMap[fk];
-                    }
-                  }
-                }
-              }
+              this._clearFileMappingsForItem(localItem, fileKeyMap);
             }
           }
           delete itemKeyMap[mapKey];
@@ -871,13 +1183,27 @@ export class SyncEngine {
           delete pendingZoteroKeys[mapKey];
           deleted++;
         } else if (entry.type === "file") {
-          const fKey = getFileEntryKey(fileKeyMap[mapKey]);
-          if (fKey) {
-            const localAtt = Zotero.Items.getByLibraryAndKey(libraryID, fKey);
-            if (localAtt && !localAtt.deleted) {
+          const fKeys = getFileEntryKeys(fileKeyMap[mapKey]);
+          if (fKeys.length > 0) {
+            const liveKeys: string[] = [];
+            for (const fk of fKeys) {
+              const localAtt = Zotero.Items.getByLibraryAndKey(libraryID, fk);
+              if (localAtt && !localAtt.deleted) {
+                liveKeys.push(fk);
+              }
+            }
+            if (liveKeys.length > 0) {
+              if (liveKeys.length < fKeys.length) {
+                const [primary, ...rest] = liveKeys;
+                const sha = getFileEntrySha256(fileKeyMap[mapKey]);
+                fileKeyMap[mapKey] =
+                  rest.length > 0
+                    ? { key: primary, sha256: sha, extraKeys: rest }
+                    : { key: primary, sha256: sha };
+              }
               log(
                 `Skipping server delete for file ${mapKey}:` +
-                  ` local attachment ${fKey} was restored from Trash`,
+                  ` local attachment ${liveKeys[0]} is still live`,
               );
               continue;
             }
@@ -929,6 +1255,16 @@ export class SyncEngine {
         const status = extractHttpStatus(err);
         if (status === 404 || status === 410) {
           if (entry.type === "item") {
+            const zKey = itemKeyMap[entry.id] as string | undefined;
+            if (zKey) {
+              const localItem = Zotero.Items.getByLibraryAndKey(
+                libraryID,
+                zKey,
+              );
+              if (localItem) {
+                this._clearFileMappingsForItem(localItem, fileKeyMap);
+              }
+            }
             delete itemKeyMap[entry.id];
             delete noteKeyMap[entry.id];
             delete itemSnapshot[entry.id];
@@ -1057,7 +1393,7 @@ export class SyncEngine {
 
     // 0b. Apply explicit server deleted_collections tombstones (matched by ID
     //     OR zotero_collection_key) deepest-first so descendant items are
-    //     always rescued into rootCol before parent erases cascade.
+    //     always rescued into Unfiled (or rootCol fallback) before parent erases cascade.
     if (response.deleted_collections?.length) {
       const tombTargets: Array<{
         mk: string;
@@ -1091,8 +1427,15 @@ export class SyncEngine {
           if (localCol && !(localCol as any).deleted) {
             const parentKeyForCleanup = localCol.parentKey || false;
             const rescueItemIds = this._collectSubtreeItemIds(localCol);
-            if (rescueItemIds.length > 0 && rootCol) {
-              await this._addItemsToCollection(rootCol, rescueItemIds);
+            if (rescueItemIds.length > 0) {
+              await this._rescueItemsFromErasingCollection(
+                libraryID,
+                rootCol || null,
+                rootColId,
+                rootKey || "",
+                localCol,
+                rescueItemIds,
+              );
             }
             await localCol.eraseTx();
             await this._pruneEmptyUnmappedParents(
@@ -1355,7 +1698,7 @@ export class SyncEngine {
 
     // 2. Detect locally-mapped collections deleted on the server and remove
     //    them locally — deepest subcollections FIRST so every child's items
-    //    are moved to rootCol before its parent is erased!
+    //    are rescued into Unfiled (or rootCol fallback) before its parent is erased!
     const toDeleteKeys = Object.keys(collectionKeyMap).filter(
       (mk) => !serverColIds.has(mk),
     );
@@ -1393,11 +1736,18 @@ export class SyncEngine {
           if (col && !(col as any).deleted) {
             parentKeyForCleanup = col.parentKey || false;
             const childItemIds: number[] = col.getChildItems(true);
-            if (childItemIds.length > 0 && rootColId) {
-              const latestRoot = Zotero.Collections.get(rootColId);
-              if (latestRoot) {
-                await this._addItemsToCollection(latestRoot, childItemIds);
-              }
+            if (childItemIds.length > 0) {
+              const latestRoot = rootColId
+                ? Zotero.Collections.get(rootColId) || null
+                : null;
+              await this._rescueItemsFromErasingCollection(
+                libraryID,
+                latestRoot,
+                rootColId,
+                rootKey || "",
+                col,
+                childItemIds,
+              );
             }
             await col.eraseTx();
             log(
@@ -1787,6 +2137,7 @@ export class SyncEngine {
     const collectionKeyMap = getKeyMap("collectionKeyMap");
     const collectionMetaMap = getCollectionMetaMap();
     const collectionSnapshot = getCollectionSyncSnapshot();
+    const pendingZoteroColKeys = getPendingZoteroColKeys();
     const pushWatermark = (getPref("pushWatermark") as string) || "";
     const sinceDate = parseZoteroUtcDate(pushWatermark);
     let remoteCollections: Map<string, MisciteCollection> | null =
@@ -1794,6 +2145,7 @@ export class SyncEngine {
 
     let mapChanged = false;
     let snapshotChanged = false;
+    let pendingColsChanged = false;
 
     // 1. Push local renames/moves for already-mapped NON-SYSTEM collections
     for (const [mapKey, mappedVal] of Object.entries(collectionKeyMap)) {
@@ -2009,18 +2361,29 @@ export class SyncEngine {
               `Resolved 409 on collection "${localPath}": merged ${col.key} into ${winner.key}`,
             );
           } else {
+            if (existingKey && dataObj?.id && isZoteroSyncConfigured()) {
+              pendingZoteroColKeys[`m${dataObj.id}`] = existingKey;
+              pendingColsChanged = true;
+            }
             log(
               `Skipped 409 collection "${localPath}" awaiting winner ${existingKey || "(unknown)"}`,
             );
           }
         } else if (status === 410) {
           // Server tombstoned this collection (e.g. deleted on PC-A while Zotero
-          // Sync lagged on PC-B): rescue subtree items to root and erase folder.
+          // Sync lagged on PC-B): rescue orphaned subtree items to Unfiled and erase folder.
           setSuppressDeleteNotifier(true);
           try {
             const rescueItemIds = this._collectSubtreeItemIds(col);
             if (rescueItemIds.length > 0) {
-              await this._addItemsToCollection(rootCol, rescueItemIds);
+              await this._rescueItemsFromErasingCollection(
+                libraryID,
+                rootCol,
+                rootColId,
+                rootCol.key,
+                col,
+                rescueItemIds,
+              );
             }
             await col.eraseTx();
           } finally {
@@ -2048,6 +2411,9 @@ export class SyncEngine {
     }
     if (snapshotChanged) {
       setCollectionSyncSnapshot(collectionSnapshot);
+    }
+    if (pendingColsChanged) {
+      setPendingZoteroColKeys(pendingZoteroColKeys);
     }
 
     return { errors };
@@ -2656,14 +3022,6 @@ export class SyncEngine {
       }
     }
 
-    // Ensure item is present in rootCol ("miscite.review")
-    if (rootColId) {
-      const rootCol = Zotero.Collections.get(rootColId);
-      if (rootCol && !rootCol.hasItem(zItem.id)) {
-        await this._addItemsToCollection(rootCol, [zItem.id]);
-      }
-    }
-
     // Silently bind zotero_item_key for already-mapped legacy items lacking one
     if (!newlyCreated && !newlyLinked && !remoteZKey && zItem.key) {
       await this._claimItemKeyOnServer(
@@ -2828,7 +3186,12 @@ export class SyncEngine {
     const postEffectiveMs = floorToWholeSecondsMs(
       getEffectiveModifiedDate(zItem).getTime(),
     );
-    const rootCol = rootColId ? Zotero.Collections.get(rootColId) : null;
+    const inSubtree = this._isItemInMisciteSubtree(
+      zItem,
+      rootColId,
+      rootColKey,
+      libraryID,
+    );
     const isOwnPub = this._hasOwnPublicationCollection(mi.collection_ids || []);
     itemSnapshot[mapKey] = {
       serverUpdatedAt: mi.updated_at,
@@ -2845,7 +3208,8 @@ export class SyncEngine {
       populatedFields: metadataPulled
         ? computePopulatedFieldsFromZotero(zItem)
         : (snap?.populatedFields ?? computePopulatedFieldsFromMiscite(mi)),
-      inRoot: Boolean(rootCol && rootCol.hasItem(zItem.id)),
+      inRoot: inSubtree,
+      inMisciteSubtree: inSubtree,
       isOwnPublication: isOwnPub,
     };
 
@@ -3091,19 +3455,27 @@ export class SyncEngine {
         if (status === 404 || status === 410) {
           const mk = `m${retryId}`;
           const mappedKey = itemKeyMap[mk] as string | undefined;
-          if (status === 410 && mappedKey) {
+          if (mappedKey) {
             const localItem = Zotero.Items.getByLibraryAndKey(
               libraryID,
               mappedKey,
             );
-            if (localItem && !localItem.deleted) {
-              setSuppressDeleteNotifier(true);
-              try {
-                localItem.deleted = true;
-                await localItem.saveTx();
-                deleted++;
-              } finally {
-                setSuppressDeleteNotifier(false);
+            if (localItem) {
+              this._clearFileMappingsForItem(localItem);
+              if (status === 410 && !localItem.deleted) {
+                try {
+                  await this._applyServerItemDeletionLocally(
+                    localItem,
+                    rootColId,
+                    rootColKey,
+                    libraryID,
+                  );
+                  deleted++;
+                } catch (delErr) {
+                  log(
+                    `Failed local cleanup for retry pull 410 item ${retryId}: ${delErr}`,
+                  );
+                }
               }
             }
           }
@@ -3167,20 +3539,20 @@ export class SyncEngine {
           try {
             const zItem = Zotero.Items.getByLibraryAndKey(libraryID, zoteroKey);
             if (zItem && !zItem.deleted) {
-              for (const attId of zItem.getAttachments()) {
-                const att = Zotero.Items.get(attId);
-                if (att) {
-                  for (const [fk, fv] of Object.entries(fileKeyMap)) {
-                    if (getFileEntryKey(fv) === att.key) delete fileKeyMap[fk];
-                  }
-                }
-              }
-              zItem.deleted = true;
-              await zItem.saveTx();
+              this._clearFileMappingsForItem(zItem, fileKeyMap);
+              const outcome = await this._applyServerItemDeletionLocally(
+                zItem,
+                rootColId,
+                rootColKey,
+                libraryID,
+              );
               trashed = true;
               log(
-                `Trashed item "${zItem.getField("title")}"` +
-                  ` (server item ${tomb.id} was deleted)`,
+                outcome === "detached"
+                  ? `Detached item "${zItem.getField("title")}" from miscite.review` +
+                      ` (preserved in personal collection; server item ${tomb.id} deleted)`
+                  : `Trashed item "${zItem.getField("title")}"` +
+                      ` (server item ${tomb.id} was deleted)`,
               );
             } else {
               trashed = Boolean(mappedKey);
@@ -3287,8 +3659,11 @@ export class SyncEngine {
     const noteKeyMap = getNoteKeyMap();
     const itemSnapshot = getItemSyncSnapshot();
     const pendingZoteroKeys = getPendingZoteroKeys();
+    const deferredConflictKeys = getDeferredConflictKeys();
+    let deferredConflictsChanged = false;
     const restoredItemKeys = new Set<string>(getRestoredItemKeys());
     let restoredKeysChanged = false;
+    const extraRetryPullIds = new Set<number>();
 
     // Build reverse map: zotero_key -> miscite_id
     const reverseMap: Record<string, number> = {};
@@ -3301,11 +3676,21 @@ export class SyncEngine {
       }
     }
 
+    // Prune deferredConflictKeys entries whose local item no longer exists/is trashed
+    for (const defKey of Object.keys(deferredConflictKeys)) {
+      const candidate = Zotero.Items.getByLibraryAndKey(libraryID, defKey);
+      if (!candidate || candidate.deleted) {
+        delete deferredConflictKeys[defKey];
+        deferredConflictsChanged = true;
+      }
+    }
+
     const fileKeyMap = getFileKeyMap();
     const mappedFileKeys = new Set<string>();
     for (const entry of Object.values(fileKeyMap)) {
-      const k = getFileEntryKey(entry);
-      if (k) mappedFileKeys.add(k);
+      for (const k of getFileEntryKeys(entry)) {
+        mappedFileKeys.add(k);
+      }
     }
     const skippedFileHashes = getSkippedFileHashes();
 
@@ -3355,11 +3740,13 @@ export class SyncEngine {
       parseZoteroUtcDate(pushWatermark).getTime(),
     );
     const pendingZoteroColKeys = getPendingZoteroColKeys();
+    const skipWinnerPushKeys = new Set<string>();
 
     for (const zItem of items) {
       if (!zItem.isRegularItem()) continue;
       if (zItem.deleted) continue;
       if (failedPullKeys?.has(zItem.key)) continue;
+      if (skipWinnerPushKeys.has(zItem.key)) continue;
 
       const normZKey = normalizeZoteroKey(zItem.key);
       const misciteId = reverseMap[zItem.key] ?? reverseMap[normZKey];
@@ -3368,7 +3755,68 @@ export class SyncEngine {
       const isUnmapped = !misciteId;
       const isRetry = prevRetryPushKeys.has(zItem.key);
 
+      // Avoid repeating POST /items -> 409 for an unmapped duplicate item
+      // already deferred awaiting a winning Zotero-Synced item key.
+      if (isUnmapped && deferredConflictKeys[normZKey]) {
+        const def = deferredConflictKeys[normZKey];
+        const winner = Zotero.Items.getByLibraryAndKey(
+          libraryID,
+          def.winnerKey,
+        );
+        if (winner && !winner.deleted) {
+          itemKeyMap[def.mapKey] = winner.key;
+          const winnerServerId = parseInt(def.mapKey.slice(1), 10);
+          if (!isNaN(winnerServerId) && winnerServerId > 0) {
+            reverseMap[winner.key] = winnerServerId;
+            reverseMap[normalizeZoteroKey(winner.key)] = winnerServerId;
+            if (!itemSnapshot[def.mapKey]) {
+              extraRetryPullIds.add(winnerServerId);
+              skipWinnerPushKeys.add(winner.key);
+            }
+          }
+          delete pendingZoteroKeys[def.mapKey];
+          delete deferredConflictKeys[normZKey];
+          deferredConflictsChanged = true;
+          this._clearFileMappingsForItem(zItem, undefined, mappedFileKeys);
+          try {
+            await this._applyServerItemDeletionLocally(
+              zItem,
+              rootColId,
+              rootCol.key,
+              libraryID,
+            );
+          } catch (cleanupErr) {
+            log(
+              `Failed cleaning up superseded 409 duplicate ${zItem.key}: ${cleanupErr}`,
+            );
+          }
+          processedDirtyKeys.add(zItem.key);
+          log(
+            `Resolved deferred 409 duplicate ${zItem.key}:` +
+              ` winner ${winner.key} arrived for ${def.mapKey}`,
+          );
+          continue;
+        }
+        if (pendingZoteroKeys[def.mapKey]) {
+          processedDirtyKeys.add(zItem.key);
+          log(
+            `Skipping deferred 409 item "${zItem.getField("title")}" (${zItem.key}):` +
+              ` still awaiting winner ${def.winnerKey} for ${def.mapKey}`,
+          );
+          continue;
+        }
+        // Pending winner resolved/gone — clear deferral and continue normally
+        delete deferredConflictKeys[normZKey];
+        deferredConflictsChanged = true;
+      }
+
       const localEditableColIds = this._getItemMisciteCollectionIds(
+        zItem,
+        rootColId,
+        rootCol.key,
+        libraryID,
+      );
+      const hasUnmappedSubCol = this._hasUnmappedCustomMisciteCollection(
         zItem,
         rootColId,
         rootCol.key,
@@ -3386,11 +3834,26 @@ export class SyncEngine {
         ...localEditableColIds,
         ...pendingSnapColIds,
       ]);
-      const isCollectionDirty =
-        dirtyCollectionKeys.has(zItem.key) ||
-        (snap
-          ? !sameNumberSet(effectiveOutgoingColIds, snap.collectionIds)
-          : false);
+      // Guard: if the item sits in an unmapped non-system folder inside
+      // miscite.review (e.g. POST /collections failed, 409'd, or was rejected)
+      // and has NO other mapped editable collections, do NOT push
+      // `collection_ids: []` (which would bounce the item into Unfiled!).
+      const blockEmptyColFallback =
+        hasUnmappedSubCol && effectiveOutgoingColIds.length === 0;
+      if (isUnmapped && blockEmptyColFallback) {
+        log(
+          `Deferring push for unmapped item "${zItem.getField("title")}" (${zItem.key}):` +
+            ` target subcollection under miscite.review is not yet mapped`,
+        );
+        continue;
+      }
+
+      const isCollectionDirty = blockEmptyColFallback
+        ? false
+        : dirtyCollectionKeys.has(zItem.key) ||
+          (snap
+            ? !sameNumberSet(effectiveOutgoingColIds, snap.collectionIds)
+            : false);
 
       const trackedNoteKey = mapKey ? noteKeyMap[mapKey] : undefined;
       const syncedNoteCleared = trackedNoteKey
@@ -3421,11 +3884,57 @@ export class SyncEngine {
         hasNewFile;
 
       if (!needsPush) {
-        // Ensure legacy mapped items live in rootCol for future subtree tracking
-        if (misciteId && !rootCol.hasItem(zItem.id)) {
-          await this._addItemsToCollection(rootCol, [zItem.id]);
+        // Auto-migrate existing v0.3.1 items: strip redundant direct `rootCol`
+        // membership whenever the item already lives in >=1 subcollection under
+        // `miscite.review` (or file rootCol-only items into Unfiled so moving
+        // an item out of its subcollection never bounces back into Unfiled!).
+        if (misciteId) {
+          const hasNonRoot = this._hasNonRootMisciteCollection(
+            zItem,
+            rootColId,
+            rootCol.key,
+            libraryID,
+          );
+          if (hasNonRoot && rootCol.hasItem(zItem.id)) {
+            setSuppressDeleteNotifier(true);
+            try {
+              zItem.removeFromCollection(rootColId);
+              await zItem.saveTx({ skipDateModifiedUpdate: true });
+            } catch (migErr) {
+              log(
+                `Failed stripping redundant rootCol from ${zItem.key}: ${migErr}`,
+              );
+            } finally {
+              setSuppressDeleteNotifier(false);
+            }
+          } else if (
+            !hasNonRoot &&
+            rootCol.hasItem(zItem.id) &&
+            pendingSnapColIds.length === 0 &&
+            !snap?.isOwnPublication
+          ) {
+            try {
+              await this._syncItemCollections(
+                { id: misciteId, collection_ids: [] },
+                zItem.key,
+                libraryID,
+                { applyEditable: true },
+              );
+            } catch (migErr) {
+              log(
+                `Failed migrating rootCol-only item ${zItem.key} to Unfiled: ${migErr}`,
+              );
+            }
+          }
           if (snap) {
-            snap.inRoot = true;
+            const inSubtree = this._isItemInMisciteSubtree(
+              zItem,
+              rootColId,
+              rootCol.key,
+              libraryID,
+            );
+            snap.inRoot = inSubtree;
+            snap.inMisciteSubtree = inSubtree;
           }
         }
         if (wasMetadataJustPulled) {
@@ -3458,6 +3967,8 @@ export class SyncEngine {
         let targetMisciteId: number;
         let serverItemResp: MisciteItem | undefined;
         let fileErrors = 0;
+        let filesUploaded = 0;
+        let didItemWrite = false;
         let itemWriteUpdatedAt = "";
         const recordItemTimestamp = (ts: string | null | undefined): void => {
           if (!ts) return;
@@ -3466,42 +3977,57 @@ export class SyncEngine {
         };
 
         if (misciteId) {
-          // Single atomic PUT carrying metadata + collection_ids + zotero_item_key
-          // + optional clear_fields (eliminates the 2-step PUT -> setItemCollections
-          // race and guarantees a single updated_at!).
-          const updatePayload: UpdateItemRequest =
-            localMetaChanged || isRetry || !snap
-              ? {
-                  ...data,
-                  zotero_item_key: normZKey,
-                  collection_ids: effectiveOutgoingColIds,
-                  ...(clearFields.length > 0
-                    ? { clear_fields: clearFields }
-                    : {}),
-                }
-              : {
-                  zotero_item_key: normZKey,
-                  collection_ids: effectiveOutgoingColIds,
-                };
-
-          const resp = await api.updateItem(misciteId, updatePayload);
-          serverItemResp = resp?.data;
-          recordItemTimestamp(serverItemResp?.updated_at || resp?.server_time);
-          updated++;
           targetMisciteId = misciteId;
+          // Skip redundant PUT /items/{id} when ONLY `hasNewFile` triggered
+          // Phase 4 (neither metadata nor collections changed!).
+          const needsItemPut =
+            localMetaChanged || isCollectionDirty || isRetry || !snap;
+          if (needsItemPut) {
+            // Single atomic PUT carrying metadata + collection_ids + zotero_item_key
+            // + optional clear_fields (omits collection_ids when guarding an
+            // unmapped local subcollection so server preserves existing folders).
+            const updatePayload: UpdateItemRequest =
+              localMetaChanged || isRetry || !snap
+                ? {
+                    ...data,
+                    zotero_item_key: normZKey,
+                    ...(blockEmptyColFallback
+                      ? {}
+                      : { collection_ids: effectiveOutgoingColIds }),
+                    ...(clearFields.length > 0
+                      ? { clear_fields: clearFields }
+                      : {}),
+                  }
+                : {
+                    zotero_item_key: normZKey,
+                    collection_ids: effectiveOutgoingColIds,
+                  };
 
-          if (localMetaChanged || isRetry || !snap) {
-            if (data.notes === "") {
-              delete noteKeyMap[mapKey];
-            } else if (data.notes && !noteKeyMap[mapKey]) {
-              const firstNoteKey = this._firstNonEmptyNoteKey(zItem);
-              if (firstNoteKey) noteKeyMap[mapKey] = firstNoteKey;
+            const resp = await api.updateItem(misciteId, updatePayload);
+            serverItemResp = resp?.data;
+            recordItemTimestamp(
+              serverItemResp?.updated_at || resp?.server_time,
+            );
+            updated++;
+            didItemWrite = true;
+
+            if (localMetaChanged || isRetry || !snap) {
+              if (data.notes === "") {
+                delete noteKeyMap[mapKey];
+              } else if (data.notes && !noteKeyMap[mapKey]) {
+                const firstNoteKey = this._firstNonEmptyNoteKey(zItem);
+                if (firstNoteKey) noteKeyMap[mapKey] = firstNoteKey;
+              }
             }
           }
 
           const fileRes = await pushFiles(api, misciteId, zItem);
+          filesUploaded = fileRes.uploaded;
           fileErrors = fileRes.errors;
           recordItemTimestamp(fileRes.maxUpdatedAt);
+          if (!didItemWrite && filesUploaded > 0) {
+            updated++;
+          }
         } else {
           // Single atomic POST carrying metadata + zotero_item_key +
           // collection_ids + collection_mode: "replace" (+ allow_resurrect ONLY
@@ -3531,6 +4057,7 @@ export class SyncEngine {
             restoredKeysChanged = true;
           }
           created++;
+          didItemWrite = true;
           targetMisciteId = newItem.id;
 
           if (data.notes) {
@@ -3539,51 +4066,79 @@ export class SyncEngine {
           }
 
           const fileRes = await pushFiles(api, newItem.id, zItem);
+          filesUploaded = fileRes.uploaded;
           fileErrors = fileRes.errors;
           recordItemTimestamp(fileRes.maxUpdatedAt);
         }
 
-        // Ensure synced item is present in rootCol ("miscite.review")
-        if (!rootCol.hasItem(zItem.id)) {
-          await this._addItemsToCollection(rootCol, [zItem.id]);
-        }
-
         // Reconcile server's authoritative collection_ids (e.g. Unfiled dropped
-        // or Own publications preserved). Fallback to legacy setItemCollections
-        // ONLY if the server response omitted `collection_ids` (e.g. legacy mock).
+        // or Own publications preserved) ONLY when we actually pushed the item.
+        // Fallback to legacy setItemCollections ONLY if the server response
+        // omitted `collection_ids` (e.g. legacy mock) and we aren't guarding an
+        // unmapped local subcollection.
         let finalServerColIds: number[] | undefined =
           serverItemResp?.collection_ids;
-        if (!Array.isArray(finalServerColIds)) {
-          const colResp = await api.setItemCollections(
-            targetMisciteId,
-            effectiveOutgoingColIds,
-          );
-          recordItemTimestamp(colResp?.updated_at || colResp?.server_time);
-          finalServerColIds = colResp?.collection_ids;
-        }
-        if (Array.isArray(finalServerColIds)) {
-          await this._syncItemCollections(
-            {
-              id: targetMisciteId,
-              collection_ids: finalServerColIds,
-            } as MisciteItem,
-            zItem.key,
+        if (didItemWrite) {
+          if (!Array.isArray(finalServerColIds) && !blockEmptyColFallback) {
+            const colResp = await api.setItemCollections(
+              targetMisciteId,
+              effectiveOutgoingColIds,
+            );
+            recordItemTimestamp(colResp?.updated_at || colResp?.server_time);
+            finalServerColIds = colResp?.collection_ids;
+          }
+          if (Array.isArray(finalServerColIds)) {
+            await this._syncItemCollections(
+              {
+                id: targetMisciteId,
+                collection_ids: finalServerColIds,
+              } as MisciteItem,
+              zItem.key,
+              libraryID,
+              { applyEditable: !blockEmptyColFallback },
+            );
+          }
+        } else if (
+          this._hasNonRootMisciteCollection(
+            zItem,
+            rootColId,
+            rootCol.key,
             libraryID,
-            { applyEditable: true },
-          );
+          ) &&
+          rootCol.hasItem(zItem.id)
+        ) {
+          // Strip redundant rootCol even on file-only syncs
+          setSuppressDeleteNotifier(true);
+          try {
+            zItem.removeFromCollection(rootColId);
+            await zItem.saveTx({ skipDateModifiedUpdate: true });
+          } finally {
+            setSuppressDeleteNotifier(false);
+          }
         }
 
         const finalMapKey = `m${targetMisciteId}`;
-        const finalServerUpdatedAt = itemWriteUpdatedAt;
+        const existingSnap = itemSnapshot[finalMapKey];
+        const finalServerUpdatedAt =
+          itemWriteUpdatedAt || existingSnap?.serverUpdatedAt || "";
         const finalServerColsUpdatedAt =
           serverItemResp?.collections_updated_at ||
           serverItemResp?.updated_at ||
+          existingSnap?.serverCollectionsUpdatedAt ||
           finalServerUpdatedAt;
         const storedEditableCols = Array.isArray(finalServerColIds)
           ? this._getServerEditableCollectionIds({
               collection_ids: finalServerColIds,
             } as MisciteItem)
-          : effectiveOutgoingColIds;
+          : blockEmptyColFallback && existingSnap
+            ? existingSnap.collectionIds
+            : effectiveOutgoingColIds;
+        const inSubtree = this._isItemInMisciteSubtree(
+          zItem,
+          rootColId,
+          rootCol.key,
+          libraryID,
+        );
         itemSnapshot[finalMapKey] = {
           serverUpdatedAt: finalServerUpdatedAt,
           serverCollectionsUpdatedAt: finalServerColsUpdatedAt,
@@ -3592,10 +4147,11 @@ export class SyncEngine {
             getEffectiveModifiedDate(zItem).getTime(),
           ),
           populatedFields: currentPopulated,
-          inRoot: rootCol.hasItem(zItem.id),
-          isOwnPublication: this._hasOwnPublicationCollection(
-            finalServerColIds || [],
-          ),
+          inRoot: inSubtree,
+          inMisciteSubtree: inSubtree,
+          isOwnPublication: Array.isArray(finalServerColIds)
+            ? this._hasOwnPublicationCollection(finalServerColIds)
+            : Boolean(existingSnap?.isOwnPublication),
         };
 
         if (fileErrors > 0) {
@@ -3608,17 +4164,24 @@ export class SyncEngine {
         const status = extractHttpStatus(err);
 
         // 410 Gone (or 404 on PUT): item was deleted/tombstoned on server!
-        // Mirror the server deletion locally (trash in Zotero) instead of
-        // resurrecting or freezing pushWatermark forever.
+        // Mirror the server deletion locally (preserving outside personal
+        // collections instead of trashing!) without aborting Phase 5.
         if (status === 410 || (status === 404 && misciteId)) {
-          setSuppressDeleteNotifier(true);
+          let outcome: "detached" | "trashed" = "trashed";
+          this._clearFileMappingsForItem(zItem, undefined, mappedFileKeys);
           try {
             if (!zItem.deleted) {
-              zItem.deleted = true;
-              await zItem.saveTx();
+              outcome = await this._applyServerItemDeletionLocally(
+                zItem,
+                rootColId,
+                rootCol.key,
+                libraryID,
+              );
             }
-          } finally {
-            setSuppressDeleteNotifier(false);
+          } catch (delErr) {
+            log(
+              `Failed local cleanup for HTTP ${status} item ${zItem.key}: ${delErr}`,
+            );
           }
           if (mapKey) {
             delete itemKeyMap[mapKey];
@@ -3626,27 +4189,97 @@ export class SyncEngine {
             delete itemSnapshot[mapKey];
             delete pendingZoteroKeys[mapKey];
           }
+          if (deferredConflictKeys[normZKey]) {
+            delete deferredConflictKeys[normZKey];
+            deferredConflictsChanged = true;
+          }
           if (restoredItemKeys.delete(normZKey)) {
             restoredKeysChanged = true;
           }
           processedDirtyKeys.add(zItem.key);
           deleted++;
           log(
-            `Trashed local item "${zItem.getField("title")}" (${zItem.key})` +
-              ` after server HTTP ${status} tombstone`,
+            outcome === "detached"
+              ? `Detached local item "${zItem.getField("title")}" (${zItem.key})` +
+                  ` from miscite.review (preserved in personal collection) after HTTP ${status}`
+              : `Trashed local item "${zItem.getField("title")}" (${zItem.key})` +
+                  ` after server HTTP ${status} tombstone`,
           );
           continue;
         }
 
-        // 409 Conflict: server already bound this item to another PC's key.
+        // 409 Conflict:
+        // - Case B (`conflicting_item_id`): server already binds `zItem.key` to
+        //   another server item ID (e.g. api_sync.py:1264, 1600 — no `data`).
+        // - Case A (`existing_zotero_item_key != normZKey` + `data.id`): server
+        //   already links that item to another PC's Zotero key.
         if (status === 409) {
           const body = extractHttpErrorBody(err);
+          const conflictingItemId =
+            typeof body?.conflicting_item_id === "number" &&
+            Number.isInteger(body.conflicting_item_id) &&
+            body.conflicting_item_id > 0
+              ? body.conflicting_item_id
+              : 0;
           const existingKey = normalizeZoteroKey(
             typeof body?.existing_zotero_item_key === "string"
               ? body.existing_zotero_item_key
               : "",
           );
           const serverData = body?.data as MisciteItem | undefined;
+
+          if (conflictingItemId > 0) {
+            const targetMapKey = `m${conflictingItemId}`;
+            if (mapKey && mapKey !== targetMapKey) {
+              delete itemKeyMap[mapKey];
+              delete noteKeyMap[mapKey];
+              delete itemSnapshot[mapKey];
+            }
+            itemKeyMap[targetMapKey] = zItem.key;
+            reverseMap[zItem.key] = conflictingItemId;
+            reverseMap[normZKey] = conflictingItemId;
+            delete pendingZoteroKeys[targetMapKey];
+            if (deferredConflictKeys[normZKey]) {
+              delete deferredConflictKeys[normZKey];
+              deferredConflictsChanged = true;
+            }
+            try {
+              const fetched = await api.getItem(conflictingItemId);
+              const mi = fetched?.data;
+              if (mi?.id) {
+                const inSubtree = this._isItemInMisciteSubtree(
+                  zItem,
+                  rootColId,
+                  rootCol.key,
+                  libraryID,
+                );
+                itemSnapshot[targetMapKey] = {
+                  serverUpdatedAt: mi.updated_at || "",
+                  serverCollectionsUpdatedAt:
+                    mi.collections_updated_at || mi.updated_at || "",
+                  collectionIds: this._getServerEditableCollectionIds(mi),
+                  localModifiedMs: floorToWholeSecondsMs(
+                    getEffectiveModifiedDate(zItem).getTime(),
+                  ),
+                  populatedFields: currentPopulated,
+                  inRoot: inSubtree,
+                  inMisciteSubtree: inSubtree,
+                  isOwnPublication: this._hasOwnPublicationCollection(
+                    mi.collection_ids || [],
+                  ),
+                };
+              }
+            } catch {
+              extraRetryPullIds.add(conflictingItemId);
+            }
+            processedDirtyKeys.add(zItem.key);
+            log(
+              `Resolved 409 conflicting_item_id on "${zItem.getField("title")}":` +
+                ` bound ${targetMapKey} -> ${zItem.key}`,
+            );
+            continue;
+          }
+
           if (existingKey && existingKey !== normZKey && serverData?.id) {
             const conflictMapKey = `m${serverData.id}`;
             const winner = Zotero.Items.getByLibraryAndKey(
@@ -3655,15 +4288,85 @@ export class SyncEngine {
             );
             if (winner && !winner.deleted) {
               itemKeyMap[conflictMapKey] = winner.key;
-              if (!misciteId) {
-                // Duplicate unmapped item matched an existing live winner
-                setSuppressDeleteNotifier(true);
+              reverseMap[winner.key] = serverData.id;
+              reverseMap[normalizeZoteroKey(winner.key)] = serverData.id;
+              if (mapKey && mapKey !== conflictMapKey) {
+                delete itemKeyMap[mapKey];
+                delete noteKeyMap[mapKey];
+                delete itemSnapshot[mapKey];
+              }
+              delete pendingZoteroKeys[conflictMapKey];
+              if (deferredConflictKeys[normZKey]) {
+                delete deferredConflictKeys[normZKey];
+                deferredConflictsChanged = true;
+              }
+              this._clearFileMappingsForItem(zItem, undefined, mappedFileKeys);
+              try {
+                await this._applyServerItemDeletionLocally(
+                  zItem,
+                  rootColId,
+                  rootCol.key,
+                  libraryID,
+                );
+              } catch (cleanupErr) {
+                log(
+                  `Failed cleaning up duplicate 409 item ${zItem.key}: ${cleanupErr}`,
+                );
+              }
+              if (!itemSnapshot[conflictMapKey]) {
                 try {
-                  zItem.deleted = true;
-                  await zItem.saveTx();
-                } finally {
-                  setSuppressDeleteNotifier(false);
+                  if (Array.isArray(serverData.collection_ids)) {
+                    await this._syncItemCollections(
+                      serverData,
+                      winner.key,
+                      libraryID,
+                      { applyEditable: true },
+                    );
+                  }
+                } catch (syncErr) {
+                  log(
+                    `Failed syncing 409 winner collections for ${conflictMapKey}: ${syncErr}`,
+                  );
                 }
+                const winnerInSubtree = this._isItemInMisciteSubtree(
+                  winner,
+                  rootColId,
+                  rootCol.key,
+                  libraryID,
+                );
+                const winnerEditableCols = Array.isArray(
+                  serverData.collection_ids,
+                )
+                  ? this._getServerEditableCollectionIds(serverData)
+                  : this._getItemMisciteCollectionIds(
+                      winner,
+                      rootColId,
+                      rootCol.key,
+                      libraryID,
+                    );
+                itemSnapshot[conflictMapKey] = {
+                  // Leave serverUpdatedAt empty so next Phase 3 retryPullIds
+                  // reconciles full metadata + notes + files, while accurate
+                  // collectionIds + localModifiedMs prevent Phase 4 from ever
+                  // pushing collection_ids: [] before that pull completes.
+                  serverUpdatedAt: "",
+                  serverCollectionsUpdatedAt:
+                    serverData.collections_updated_at ||
+                    serverData.updated_at ||
+                    "",
+                  collectionIds: winnerEditableCols,
+                  localModifiedMs: floorToWholeSecondsMs(
+                    getEffectiveModifiedDate(winner).getTime(),
+                  ),
+                  populatedFields: computePopulatedFieldsFromZotero(winner),
+                  inRoot: winnerInSubtree,
+                  inMisciteSubtree: winnerInSubtree,
+                  isOwnPublication: this._hasOwnPublicationCollection(
+                    serverData.collection_ids || [],
+                  ),
+                };
+                extraRetryPullIds.add(serverData.id);
+                skipWinnerPushKeys.add(winner.key);
               }
               processedDirtyKeys.add(zItem.key);
               log(
@@ -3672,13 +4375,112 @@ export class SyncEngine {
               );
               continue;
             }
-            if (isZoteroSyncConfigured()) {
-              pendingZoteroKeys[conflictMapKey] = existingKey;
+            if (winner && winner.deleted) {
+              // Winning key was already trashed locally; bind it so next Phase 1
+              // deletes on server and defer this duplicate so it doesn't loop.
+              itemKeyMap[conflictMapKey] = winner.key;
+              deferredConflictKeys[normZKey] = {
+                mapKey: conflictMapKey,
+                winnerKey: existingKey,
+              };
+              deferredConflictsChanged = true;
               processedDirtyKeys.add(zItem.key);
               log(
-                `Deferred 409 item ${conflictMapKey} awaiting winner ${existingKey}`,
+                `Resolved 409 on "${zItem.getField("title")}":` +
+                  ` bound trashed winner ${existingKey} for ${conflictMapKey}`,
               );
               continue;
+            }
+            if (isZoteroSyncConfigured()) {
+              pendingZoteroKeys[conflictMapKey] = existingKey;
+              deferredConflictKeys[normZKey] = {
+                mapKey: conflictMapKey,
+                winnerKey: existingKey,
+              };
+              deferredConflictsChanged = true;
+              if (mapKey && mapKey === conflictMapKey) {
+                delete itemKeyMap[mapKey];
+                delete noteKeyMap[mapKey];
+                delete itemSnapshot[mapKey];
+              }
+              processedDirtyKeys.add(zItem.key);
+              log(
+                `Deferred 409 item ${conflictMapKey} (${zItem.key}) awaiting winner ${existingKey}`,
+              );
+              continue;
+            }
+            // Single-machine profile (no Zotero Sync): force_relink to local key
+            try {
+              const relinkResp = await api.updateItem(serverData.id, {
+                ...data,
+                zotero_item_key: normZKey,
+                force_relink: true,
+                ...(blockEmptyColFallback
+                  ? {}
+                  : { collection_ids: effectiveOutgoingColIds }),
+              });
+              const relinked = relinkResp?.data;
+              recordServerUpdatedAt(
+                relinked?.updated_at || relinkResp?.server_time,
+              );
+              itemKeyMap[conflictMapKey] = zItem.key;
+              reverseMap[zItem.key] = serverData.id;
+              reverseMap[normZKey] = serverData.id;
+              if (mapKey && mapKey !== conflictMapKey) {
+                delete itemKeyMap[mapKey];
+                delete noteKeyMap[mapKey];
+                delete itemSnapshot[mapKey];
+              }
+              const relinkCols = relinked?.collection_ids;
+              if (Array.isArray(relinkCols)) {
+                await this._syncItemCollections(
+                  {
+                    id: serverData.id,
+                    collection_ids: relinkCols,
+                  } as MisciteItem,
+                  zItem.key,
+                  libraryID,
+                  { applyEditable: !blockEmptyColFallback },
+                );
+              }
+              const inSubtree = this._isItemInMisciteSubtree(
+                zItem,
+                rootColId,
+                rootCol.key,
+                libraryID,
+              );
+              itemSnapshot[conflictMapKey] = {
+                serverUpdatedAt:
+                  relinked?.updated_at || relinkResp?.server_time || "",
+                serverCollectionsUpdatedAt:
+                  relinked?.collections_updated_at ||
+                  relinked?.updated_at ||
+                  "",
+                collectionIds: Array.isArray(relinkCols)
+                  ? this._getServerEditableCollectionIds({
+                      collection_ids: relinkCols,
+                    } as MisciteItem)
+                  : effectiveOutgoingColIds,
+                localModifiedMs: floorToWholeSecondsMs(
+                  getEffectiveModifiedDate(zItem).getTime(),
+                ),
+                populatedFields: currentPopulated,
+                inRoot: inSubtree,
+                inMisciteSubtree: inSubtree,
+                isOwnPublication: this._hasOwnPublicationCollection(
+                  relinkCols || [],
+                ),
+              };
+              processedDirtyKeys.add(zItem.key);
+              updated++;
+              log(
+                `Force-relinked single-PC 409 item ${conflictMapKey} -> ${zItem.key}`,
+              );
+              continue;
+            } catch (relinkErr) {
+              log(
+                `Failed single-PC force_relink for ${conflictMapKey}: ${relinkErr}`,
+              );
             }
           }
         }
@@ -3693,6 +4495,12 @@ export class SyncEngine {
     setNoteKeyMap(noteKeyMap);
     setItemSyncSnapshot(itemSnapshot);
     setPendingZoteroKeys(pendingZoteroKeys);
+    if (deferredConflictsChanged) {
+      setDeferredConflictKeys(deferredConflictKeys);
+    }
+    if (extraRetryPullIds.size > 0) {
+      setRetryPullIds([...getRetryPullIds(), ...Array.from(extraRetryPullIds)]);
+    }
     setRetryPushKeys(Array.from(failedPushKeys));
     if (restoredKeysChanged) {
       setRestoredItemKeys(Array.from(restoredItemKeys));
@@ -3865,15 +4673,6 @@ export class SyncEngine {
 
     await item.saveTx();
     log(`Created Zotero item: "${mi.title}" -> ${item.key}`);
-
-    // Add item to the root miscite collection
-    const rootColId = await getRootCollectionID();
-    if (rootColId) {
-      const rootCol = Zotero.Collections.get(rootColId);
-      if (rootCol && !rootCol.hasItem(item.id)) {
-        await this._addItemsToCollection(rootCol, [item.id]);
-      }
-    }
 
     // Create tracked child note if miscite item has notes
     await this._syncItemNote(mi, item, libraryID, noteKeyMap, {
@@ -4135,7 +4934,7 @@ export class SyncEngine {
    * untouched while server-locked `Own publications` is still synced cleanly.
    */
   private async _syncItemCollections(
-    mi: MisciteItem,
+    mi: Pick<MisciteItem, "id" | "collection_ids">,
     zoteroKey: string,
     libraryID: number,
     options: { applyEditable?: boolean } = {},
@@ -4149,6 +4948,8 @@ export class SyncEngine {
     const managedIds = this._getManagedCollectionIds(libraryID);
     const reverseColMap = this._getReverseCollectionMap(libraryID);
     const rootColId = await getRootCollectionID();
+    const rootCol = rootColId ? Zotero.Collections.get(rootColId) : null;
+    const rootColKey = rootCol?.key ?? "";
 
     const isLockedCollectionId = (localColId: number): boolean => {
       const mk = reverseColMap.get(localColId);
@@ -4243,6 +5044,38 @@ export class SyncEngine {
           zItem.addToCollection(colId);
           changed = true;
         }
+      }
+    }
+
+    // Drop hidden direct `rootCol` ("miscite.review") membership whenever the
+    // item belongs to >=1 subcollection under `miscite.review` so moving an item
+    // out of its subcollection to a personal folder never leaves `rootCol`
+    // attached and bounces it into `Unfiled`. Keep `rootCol` ONLY transiently
+    // when awaiting a pending Zotero-Synced folder (zero resolved subcollections).
+    if (rootColId && rootColKey) {
+      const afterColIds = zItem.getCollections();
+      const hasNonRootInSubtree = afterColIds.some(
+        (colId) =>
+          colId !== rootColId &&
+          this._isCollectionInMisciteSubtree(
+            colId,
+            rootColId,
+            rootColKey,
+            libraryID,
+          ),
+      );
+      if (hasNonRootInSubtree) {
+        if (afterColIds.includes(rootColId)) {
+          zItem.removeFromCollection(rootColId);
+          changed = true;
+        }
+      } else if (
+        applyEditable &&
+        !afterColIds.includes(rootColId) &&
+        (hasPendingServerCol || desiredColIds.size === 0)
+      ) {
+        zItem.addToCollection(rootColId);
+        changed = true;
       }
     }
 

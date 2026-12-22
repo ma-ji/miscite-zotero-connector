@@ -1,6 +1,7 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
+  hasSyncableUnmappedAttachment,
   MAX_UPLOAD_BYTES,
   pullFiles,
   pushFiles,
@@ -13,6 +14,7 @@ import type {
 } from "../src/modules/miscite-api";
 import {
   getFileEntryKey,
+  getFileEntryKeys,
   getFileEntrySha256,
   getFileKeyMap,
   getSkippedFileHashes,
@@ -306,5 +308,219 @@ describe("file-sync hardening (allowlist, 50 MiB, single-read, replace, sanitize
     assert.deepEqual(deletedIds, [10]);
     assert.equal(getFileEntryKey(getFileKeyMap()["m11"]), "ATT_EDITED");
     assert.equal(getFileKeyMap()["m10"], undefined);
+  });
+
+  it("treats missing on-demand disk files as non-syncable and binds duplicate identical-SHA256 local attachments via extraKeys without overwriting", async () => {
+    const bytes = new TextEncoder().encode("%PDF-1.7 identical content");
+    const hash = sha256Of(bytes);
+    env.files.set("/zotero/dup1.pdf", bytes);
+    env.files.set("/zotero/dup2.pdf", bytes);
+
+    const missingAtt = env.addItem({
+      key: "ATT_ABSENT",
+      itemType: "attachment",
+      filePath: "/zotero/not-downloaded-yet.pdf",
+      attachmentFilename: "not-downloaded-yet.pdf",
+    });
+    const dup1 = env.addItem({
+      key: "ATT_DUP01",
+      itemType: "attachment",
+      filePath: "/zotero/dup1.pdf",
+      attachmentFilename: "paper.pdf",
+    });
+    const dup2 = env.addItem({
+      key: "ATT_DUP02",
+      itemType: "attachment",
+      filePath: "/zotero/dup2.pdf",
+      attachmentFilename: "paper.pdf",
+    });
+    const parent = env.addItem({
+      key: "PARENT_DUP",
+      attachments: [missingAtt.id, dup1.id, dup2.id],
+    });
+
+    // Missing-on-disk attachment alone is NOT syncable
+    const missingParent = env.addItem({
+      key: "PARENT_MISS",
+      attachments: [missingAtt.id],
+    });
+    assert.equal(
+      await hasSyncableUnmappedAttachment(
+        missingParent as unknown as Zotero.Item,
+        new Set<string>(),
+        {},
+      ),
+      false,
+    );
+
+    const remoteFiles: MisciteFile[] = [
+      {
+        id: 50,
+        item_id: 1,
+        filename: "paper.pdf",
+        content_type: "application/pdf",
+        file_size: bytes.byteLength,
+        sha256: hash,
+        source: "upload",
+        created_at: "2026-06-01T12:00:00Z",
+      },
+    ];
+    let uploads = 0;
+    let deletes = 0;
+    const api = makeApi({
+      listItemFiles: async () => ({
+        data: remoteFiles,
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      uploadFile: async () => {
+        uploads++;
+        throw new Error("should not re-upload duplicate identical SHA-256");
+      },
+      deleteFile: async () => {
+        deletes++;
+        return { ok: true };
+      },
+    });
+
+    const r1 = await pushFiles(api, 1, parent as unknown as Zotero.Item);
+    assert.equal(r1.errors, 0);
+    assert.equal(r1.uploaded, 0);
+    assert.equal(uploads, 0);
+    assert.equal(deletes, 0);
+    // Both duplicate local keys are bound to m50 without overwriting primary key!
+    assert.deepEqual(getFileEntryKeys(getFileKeyMap()["m50"]), [
+      "ATT_DUP01",
+      "ATT_DUP02",
+    ]);
+
+    // All bound keys (primary + extraKeys) are recognized, so next sync sees ZERO unmapped files!
+    const mappedKeys = new Set<string>();
+    for (const entry of Object.values(getFileKeyMap())) {
+      for (const k of getFileEntryKeys(entry)) {
+        mappedKeys.add(k);
+      }
+    }
+    assert.equal(mappedKeys.has("ATT_DUP01"), true);
+    assert.equal(mappedKeys.has("ATT_DUP02"), true);
+    assert.equal(
+      await hasSyncableUnmappedAttachment(
+        parent as unknown as Zotero.Item,
+        mappedKeys,
+        getSkippedFileHashes(),
+      ),
+      false,
+    );
+
+    // Pull cycle also skips re-downloading because m50 is mapped locally
+    const pr = await pullFiles(api, 1, parent as unknown as Zotero.Item, 1);
+    assert.equal(pr.errors, 0);
+    assert.equal(pr.downloaded, 0);
+  });
+
+  it("allows two live local attachments with the same filename and different SHA-256 to coexist without upload+delete ping-pong", async () => {
+    const bytesA = new TextEncoder().encode("%PDF-1.7 preprint version A");
+    const bytesB = new TextEncoder().encode("%PDF-1.7 published version B");
+    const hashA = sha256Of(bytesA);
+    const hashB = sha256Of(bytesB);
+    env.files.set("/zotero/a/paper.pdf", bytesA);
+    env.files.set("/zotero/b/paper.pdf", bytesB);
+
+    const attA = env.addItem({
+      key: "ATT_SAME_A",
+      itemType: "attachment",
+      filePath: "/zotero/a/paper.pdf",
+      attachmentFilename: "paper.pdf",
+    });
+    const attB = env.addItem({
+      key: "ATT_SAME_B",
+      itemType: "attachment",
+      filePath: "/zotero/b/paper.pdf",
+      attachmentFilename: "paper.pdf",
+    });
+    const parent = env.addItem({
+      key: "PARENT_9466",
+      attachments: [attA.id, attB.id],
+    });
+
+    // Stateful server store deduplicating strictly by sha256 (matching library_files.py)
+    let nextId = 100;
+    const remoteFiles: MisciteFile[] = [];
+    let uploads = 0;
+    let deletes = 0;
+    const api = makeApi({
+      listItemFiles: async () => ({
+        data: [...remoteFiles],
+        server_time: "2026-06-01T12:00:00Z",
+        has_more: false,
+      }),
+      uploadFile: async (
+        itemId: number,
+        filename: string,
+        contentType: string,
+        data: Uint8Array,
+      ) => {
+        uploads++;
+        const sha = sha256Of(data);
+        const existing = remoteFiles.find((f) => f.sha256 === sha);
+        if (existing) {
+          return {
+            data: existing,
+            server_time: "2026-06-01T12:00:01Z",
+            has_more: false,
+          };
+        }
+        const created: MisciteFile = {
+          id: ++nextId,
+          item_id: itemId,
+          filename,
+          content_type: contentType,
+          file_size: data.byteLength,
+          sha256: sha,
+          source: "upload",
+          created_at: "2026-06-01T12:00:01Z",
+        };
+        remoteFiles.push(created);
+        return {
+          data: created,
+          item_updated_at: "2026-06-01T12:00:01Z",
+          server_time: "2026-06-01T12:00:01Z",
+          has_more: false,
+        };
+      },
+      deleteFile: async (id: number) => {
+        deletes++;
+        const idx = remoteFiles.findIndex((f) => f.id === id);
+        if (idx >= 0) remoteFiles.splice(idx, 1);
+        return { ok: true, server_time: "2026-06-01T12:00:02Z" };
+      },
+    });
+
+    // Cycle 1: both distinct PDFs upload cleanly; NEITHER deletes the other!
+    const r1 = await pushFiles(api, 9466, parent as unknown as Zotero.Item);
+    assert.equal(r1.errors, 0);
+    assert.equal(r1.uploaded, 2);
+    assert.equal(uploads, 2);
+    assert.equal(deletes, 0);
+    assert.equal(remoteFiles.length, 2);
+    assert.equal(
+      remoteFiles.some((f) => f.sha256 === hashA),
+      true,
+    );
+    assert.equal(
+      remoteFiles.some((f) => f.sha256 === hashB),
+      true,
+    );
+
+    // Cycle 2: pull + push -> ZERO downloads, ZERO uploads, ZERO deletes!
+    const p2 = await pullFiles(api, 9466, parent as unknown as Zotero.Item, 1);
+    assert.equal(p2.errors, 0);
+    assert.equal(p2.downloaded, 0);
+    const r2 = await pushFiles(api, 9466, parent as unknown as Zotero.Item);
+    assert.equal(r2.errors, 0);
+    assert.equal(r2.uploaded, 0);
+    assert.equal(uploads, 2);
+    assert.equal(deletes, 0);
+    assert.equal(remoteFiles.length, 2);
   });
 });

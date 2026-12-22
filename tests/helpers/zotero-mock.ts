@@ -422,6 +422,7 @@ export class MockZoteroEnv {
     this.setPref("collectionSyncSnapshot", "{}");
     this.setPref("pendingZoteroKeys", "{}");
     this.setPref("pendingZoteroColKeys", "{}");
+    this.setPref("deferredConflictKeys", "{}");
     this.setPref("restoredItemKeys", "[]");
     this.setPref("fileKeyMap", "{}");
     this.setPref("noteKeyMap", "{}");

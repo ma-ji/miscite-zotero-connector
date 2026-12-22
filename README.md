@@ -44,7 +44,7 @@ From **Zotero → Settings → miscite Connector**:
 - **Sync Now** — runs an incremental two-way mirror sync (only changes since last sync)
 - **Full Re-sync** — safely reconciles local pending deletes and edits, then pulls the full miscite library with server tombstones and self-heals any duplicate folders (without wiping local keymaps or discarding local changes; disabled while a sync is running)
 
-All synced items are organized under the **"miscite.review"** collection in your personal Zotero library. When pulling from miscite, the connector checks your personal library for an existing matching item (by DOI, OpenAlex ID, or title + year) and links it into `"miscite.review"` to prevent duplicates; unmatched items and collections outside `"miscite.review"` are left untouched.
+All synced items are organized inside subcollections under the **"miscite.review"** collection in your personal Zotero library (without attaching hidden direct `"miscite.review"` root membership to filed items). When pulling from miscite, the connector checks your personal library for an existing matching item (by DOI, OpenAlex ID, or title + year) and links it into `"miscite.review"` to prevent duplicates; unmatched items and collections outside `"miscite.review"` are left untouched. Moving a synced item out of its last `"miscite.review"` subcollection into an outside personal collection removes it from miscite cleanly without recreating it in `Unfiled`, and server deletions detach (rather than trash) items that also belong to outside personal Zotero collections.
 
 ### How sync works
 

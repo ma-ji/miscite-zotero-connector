@@ -20,6 +20,7 @@ declare namespace _ZoteroTypes {
       "collectionSyncSnapshot": string;
       "pendingZoteroKeys": string;
       "pendingZoteroColKeys": string;
+      "deferredConflictKeys": string;
       "restoredItemKeys": string;
       "fileKeyMap": string;
       "noteKeyMap": string;
