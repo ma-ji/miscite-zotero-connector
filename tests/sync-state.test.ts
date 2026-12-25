@@ -386,6 +386,43 @@ describe("sync-state external JSON store, migration, and delete notifier", () =>
     assert.equal(diskJson2.lastSyncTime, "2026-06-01T12:03:00Z");
   });
 
+  it("writes a first change at once, and those of a long sync once a second", async (t) => {
+    const now = Date.parse("2026-06-01T12:00:00Z");
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+    await initSyncState();
+    t.mock.timers.tick(5_000);
+    env.utf8WriteCalls = [];
+    const change = async (retryPullId: number): Promise<number> => {
+      setRetryPullIds([retryPullId]);
+      await new Promise((resolve) => setImmediate(resolve));
+      return env.utf8WriteCalls.length;
+    };
+    assert.equal(await change(1), 1);
+    for (let i = 2; i <= 40; i++) {
+      t.mock.timers.tick(100);
+      await change(i);
+    }
+    assert.equal(env.utf8WriteCalls.length, 4);
+
+    // At once if it must not be forgotten, and never without a change
+    for (const retryPullId of [41, 41]) {
+      setRetryPullIds([retryPullId]);
+      await flushSyncState();
+      assert.equal(env.utf8WriteCalls.length, 5);
+    }
+    const json = env.files.get(getSyncStateFilePath()!)!;
+    const { retryPullIds } = JSON.parse(new TextDecoder().decode(json));
+    assert.deepEqual(retryPullIds, [41]);
+
+    // Nor does it have to wait for a clock that was set back
+    t.mock.timers.tick(5_000);
+    assert.equal(await change(42), 6);
+    t.mock.timers.setTime(now - 3_600_000);
+    await change(43);
+    t.mock.timers.tick(1_000);
+    assert.equal(await change(43), 7);
+  });
+
   it("recovers gracefully from a corrupted external JSON file by backing it up and rewriting clean state", async () => {
     const statePath = getSyncStateFilePath()!;
     env.files.set(

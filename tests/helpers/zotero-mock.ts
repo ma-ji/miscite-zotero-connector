@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { basename, join as pathJoin, win32 as win32Path } from "node:path";
 import { resetSyncStateStore } from "../../src/modules/sync-state";
+import { ZOTERO_CREATOR_TYPES, ZOTERO_FIELDS } from "./zotero-fields";
 
 const PREFS_PREFIX = "extensions.miscite-connector";
 
@@ -13,6 +14,42 @@ export function formatSqlUtc(date: Date): string {
   );
 }
 
+export interface MockCreator {
+  creatorType?: string;
+  firstName?: string;
+  lastName?: string;
+  name?: string;
+}
+
+/**
+ * Like Zotero: a creator has one name or two, never both, and a role that its
+ * item type does not know becomes the main one of the type.
+ */
+function cleanCreator(creator: MockCreator, itemType: string): MockCreator {
+  const { creatorType, firstName, lastName, name } = creator;
+  if (name === undefined && lastName === undefined) {
+    throw new Error(
+      "Creator data must contain either 'name' or 'firstName'/'lastName' properties",
+    );
+  }
+  if (name !== undefined && (firstName ?? lastName) !== undefined) {
+    throw new Error(
+      "Creator data cannot contain both 'name' and 'firstName'/'lastName' properties",
+    );
+  }
+  if (!creatorType) {
+    throw new Error("Creator data must include a valid 'creatorType'");
+  }
+  const [mainRole, ...otherRoles] = ZOTERO_CREATOR_TYPES.get(itemType)!;
+  const tidy = (text = ""): string => text.trim().normalize();
+  return {
+    creatorType: otherRoles.includes(creatorType) ? creatorType : mainRole,
+    ...(name === undefined
+      ? { firstName: tidy(firstName), lastName: tidy(lastName) }
+      : { name: tidy(name) }),
+  };
+}
+
 export interface MockItemInit {
   id?: number;
   key?: string;
@@ -20,17 +57,14 @@ export interface MockItemInit {
   itemType?: string;
   itemTypeID?: number;
   deleted?: boolean;
+  dateAdded?: string;
   dateModified?: string;
   fields?: Record<string, string>;
-  creators?: Array<{
-    creatorType?: string;
-    firstName?: string;
-    lastName?: string;
-    name?: string;
-  }>;
+  creators?: MockCreator[];
   collections?: number[];
   attachments?: number[];
   notes?: number[];
+  annotations?: number[];
   noteText?: string;
   filePath?: string | null;
   attachmentFilename?: string;
@@ -46,22 +80,23 @@ export class MockZoteroItem {
   itemType: string;
   itemTypeID: number;
   deleted: boolean;
+  dateAdded: string;
   dateModified: string;
-  fields: Record<string, string>;
-  creators: Array<{
-    creatorType?: string;
-    firstName?: string;
-    lastName?: string;
-    name?: string;
-  }>;
+  /** Zotero Sync gives everything that it sends or brings a new one. */
+  version = 0;
+  fields: Record<string, string> = {};
+  creators: MockCreator[] = [];
   collections: number[];
   attachments: number[];
   notes: number[];
+  annotations: number[];
   noteText: string;
   filePath: string | null;
   attachmentFilename: string;
   attachmentContentType: string;
   parentKey: string | false;
+  /** Items that Zotero's "Merge Items" has merged into this one. */
+  replaces: string[] = [];
   saveTxError?: Error;
   saveTxCalls: Array<{ skipDateModifiedUpdate?: boolean } | undefined> = [];
   eraseTxCalls: Array<{ skipDeleteLog?: boolean } | undefined> = [];
@@ -76,12 +111,16 @@ export class MockZoteroItem {
     this.itemTypeID = init.itemTypeID ?? env.getItemTypeID(this.itemType);
     this.deleted = init.deleted ?? false;
     // Realistic Zotero SQLite UTC format (space separator, no "Z")
-    this.dateModified = init.dateModified ?? "2026-01-01 00:00:00";
-    this.fields = { ...(init.fields ?? {}) };
-    this.creators = [...(init.creators ?? [])];
+    this.dateAdded = init.dateAdded ?? "2026-01-01 00:00:00";
+    this.dateModified = init.dateModified ?? this.dateAdded;
+    for (const [field, value] of Object.entries(init.fields ?? {})) {
+      this.setField(field, value);
+    }
+    this.setCreators(init.creators ?? []);
     this.collections = [...(init.collections ?? [])];
     this.attachments = [...(init.attachments ?? [])];
     this.notes = [...(init.notes ?? [])];
+    this.annotations = [...(init.annotations ?? [])];
     this.noteText = init.noteText ?? "";
     this.filePath = init.filePath ?? null;
     this.attachmentFilename = init.attachmentFilename ?? "";
@@ -92,38 +131,67 @@ export class MockZoteroItem {
   }
 
   isRegularItem(): boolean {
-    return this.itemType !== "attachment" && this.itemType !== "note";
+    return !["attachment", "note", "annotation"].includes(this.itemType);
   }
 
   isAttachment(): boolean {
     return this.itemType === "attachment";
   }
 
-  getField(field: string): string {
-    return this.fields[field] ?? "";
+  /** The name under which this item type stores a field, if it has it at all. */
+  private storedField(field: string): string | undefined {
+    const fields = ZOTERO_FIELDS.get(this.itemType)!;
+    if (fields.has(field)) return field;
+    return Array.from(fields.keys()).find((name) => fields.get(name) === field);
   }
 
-  setField(field: string, value: string): void {
-    this.fields[field] = value;
+  /**
+   * Like Zotero: the title of a court case is its `caseName`, and `title` reads
+   * as empty unless the caller asks for the mapping of base fields.
+   */
+  getField(
+    field: string,
+    _unformatted = false,
+    includeBaseMapped = false,
+  ): string {
+    const name = includeBaseMapped ? this.storedField(field) : field;
+    return (name && this.fields[name]) || "";
   }
 
-  getCreatorsJSON() {
-    return this.creators;
+  /** Like Zotero: refuses a value for a field that this item type lacks. */
+  setField(field: string, value: unknown): void {
+    const name = this.storedField(field);
+    const text = String(value ?? "")
+      .trim()
+      .normalize();
+    if (!name && text) {
+      throw new Error(
+        `'${field}' is not a valid field for type '${this.itemType}'`,
+      );
+    }
+    if (name && text) this.fields[name] = text;
+    else if (name) delete this.fields[name];
   }
 
-  setCreators(
-    creators: Array<{
-      creatorType?: string;
-      firstName?: string;
-      lastName?: string;
-      name?: string;
-    }>,
-  ): void {
-    this.creators = creators;
+  getDisplayTitle(): string {
+    return this.getField("title", false, true);
   }
 
-  getCollections(): number[] {
-    return [...this.collections];
+  getCreatorsJSON(): MockCreator[] {
+    return this.creators.map((creator) => ({ ...creator }));
+  }
+
+  setCreators(creators: MockCreator[]): void {
+    this.creators = creators.map((creator) =>
+      cleanCreator(creator, this.itemType),
+    );
+  }
+
+  // Like Zotero, these three leave out anything in the Trash unless asked.
+  getCollections(includeTrashed = false): number[] {
+    return this.collections.filter(
+      (id) => includeTrashed || !this.env.collections.get(id)?.deleted,
+    );
   }
 
   addToCollection(colId: number): void {
@@ -144,12 +212,20 @@ export class MockZoteroItem {
     }
   }
 
-  getAttachments(): number[] {
-    return [...this.attachments];
+  getAttachments(includeTrashed = false): number[] {
+    return this.attachments.filter(
+      (id) => includeTrashed || !this.env.items.get(id)?.deleted,
+    );
   }
 
-  getNotes(): number[] {
-    return [...this.notes];
+  getNotes(includeTrashed = false): number[] {
+    return this.notes.filter(
+      (id) => includeTrashed || !this.env.items.get(id)?.deleted,
+    );
+  }
+
+  getAnnotations(): number[] {
+    return this.annotations;
   }
 
   getNote(): string {
@@ -158,6 +234,10 @@ export class MockZoteroItem {
 
   setNote(text: string): void {
     this.noteText = text;
+  }
+
+  getRelationsByPredicate(predicate: string): string[] {
+    return predicate === "dc:replaces" ? this.replaces : [];
   }
 
   async getFilePathAsync(): Promise<string | false> {
@@ -178,14 +258,22 @@ export class MockZoteroItem {
     return this.env.executeTransaction(() => this.save(opts));
   }
 
-  async erase(_opts?: { skipDeleteLog?: boolean }): Promise<boolean> {
+  // Like Zotero, notes and attachments go together with their item.
+  async erase(opts?: { skipDeleteLog?: boolean }): Promise<boolean> {
     this.env.requireTransaction();
+    for (const id of [...this.attachments, ...this.notes]) {
+      await this.env.items.get(id)?.erase(opts);
+    }
     this.deleted = true;
     for (const colId of this.collections) {
       const col = this.env.collections.get(colId);
       col?.itemIds.delete(this.id);
     }
     this.collections = [];
+    for (const parent of this.env.items.values()) {
+      parent.attachments = parent.attachments.filter((id) => id !== this.id);
+      parent.notes = parent.notes.filter((id) => id !== this.id);
+    }
     this.env.items.delete(this.id);
     return true;
   }
@@ -203,7 +291,6 @@ export interface MockCollectionInit {
   name: string;
   parentKey?: string | false;
   deleted?: boolean;
-  dateModified?: string;
   itemIds?: number[];
   saveTxError?: Error;
   eraseTxError?: Error;
@@ -216,7 +303,6 @@ export class MockZoteroCollection {
   name: string;
   parentKey: string | false;
   deleted: boolean;
-  dateModified: string;
   itemIds: Set<number>;
   saveTxError?: Error;
   eraseTxError?: Error;
@@ -231,7 +317,6 @@ export class MockZoteroCollection {
     this.name = init.name;
     this.parentKey = init.parentKey ?? false;
     this.deleted = init.deleted ?? false;
-    this.dateModified = init.dateModified ?? "2026-01-01 00:00:00";
     this.itemIds = new Set(init.itemIds ?? []);
     this.saveTxError = init.saveTxError;
     this.eraseTxError = init.eraseTxError;
@@ -293,9 +378,11 @@ export class MockZoteroCollection {
     }
   }
 
-  getChildItems(asIDs?: boolean): number[] {
-    if (asIDs) return Array.from(this.itemIds);
-    return Array.from(this.itemIds);
+  // Like Zotero, this leaves out items in the Trash unless asked for them.
+  getChildItems(_asIDs?: boolean, includeTrashed = false): number[] {
+    return Array.from(this.itemIds).filter(
+      (id) => includeTrashed || !this.env.items.get(id)?.deleted,
+    );
   }
 
   getChildCollections(asIDs?: boolean): number[] {
@@ -309,15 +396,17 @@ export class MockZoteroCollection {
   }
 
   getDescendents(
-    _includeTrashed?: boolean,
+    _nested?: boolean,
     _type?: string,
+    includeTrashed = false,
   ): Array<{ id: number; type: string }> {
     const out: Array<{ id: number; type: string }> = [];
     const queue = [this.key];
     while (queue.length > 0) {
       const parentKey = queue.shift()!;
       for (const col of this.env.collections.values()) {
-        if (!col.deleted && col.parentKey === parentKey) {
+        if (col.deleted && !includeTrashed) continue;
+        if (col.parentKey === parentKey) {
           out.push({ id: col.id, type: "collection" });
           queue.push(col.key);
         }
@@ -326,12 +415,9 @@ export class MockZoteroCollection {
     return out;
   }
 
-  async save(opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
+  async save(_opts?: { skipDateModifiedUpdate?: boolean }): Promise<number> {
     this.env.requireTransaction();
     if (this.saveTxError) throw this.saveTxError;
-    if (!opts?.skipDateModifiedUpdate && this.env.bumpDateModifiedOnSave) {
-      this.dateModified = formatSqlUtc(new Date());
-    }
     this.env.collections.set(this.id, this);
     return this.id;
   }
@@ -344,7 +430,7 @@ export class MockZoteroCollection {
     this.env.requireTransaction();
     if (this.eraseTxError) throw this.eraseTxError;
     // Mirror real Zotero cascade: erasing a parent also deletes its descendants
-    const descendants = this.getDescendents(false, "collection");
+    const descendants = this.getDescendents(false, "collection", true);
     const deletedIds = new Set<number>([this.id]);
     for (const desc of descendants) {
       deletedIds.add(desc.id);
@@ -376,7 +462,6 @@ export type MockHttpHandler = (
 ) => Promise<{ response: unknown; status?: number }>;
 
 export class MockZoteroEnv {
-  private _idCounter = 100;
   private _inTransaction = false;
   transactionCount = 0;
   profileDir = "/tmp/zotero-profile";
@@ -400,6 +485,8 @@ export class MockZoteroEnv {
   zoteroSyncUserID = 0;
   zoteroSyncUsername = "";
   zoteroSyncInProgress = false;
+  zoteroSyncCredentials = false;
+  zoteroLastSync: Date | false = false;
   logs: unknown[][] = [];
   httpHandler: MockHttpHandler | null = null;
   httpCalls: Array<{
@@ -420,7 +507,8 @@ export class MockZoteroEnv {
     [10, "webpage"],
   ]);
 
-  constructor() {
+  /** Two computers never give one key to different things: start apart. */
+  constructor(private _idCounter = 100) {
     this.setPref("apiToken", "test-token");
     this.setPref("autoSyncEnabled", true);
     this.setPref("autoSyncInterval", 15);
@@ -506,11 +594,44 @@ export class MockZoteroEnv {
     }
     this._inTransaction = true;
     this.transactionCount++;
+    const undo = this.remember();
     try {
       return await func();
+    } catch (e) {
+      undo();
+      throw e;
     } finally {
       this._inTransaction = false;
     }
+  }
+
+  /** Zotero's database rolls back what a failed transaction did. */
+  private remember(): () => void {
+    const items = Array.from(this.items.values(), (item) => ({
+      item,
+      was: {
+        ...item,
+        fields: { ...item.fields },
+        creators: [...item.creators],
+        collections: [...item.collections],
+        attachments: [...item.attachments],
+        notes: [...item.notes],
+      },
+    }));
+    const collections = Array.from(this.collections.values(), (col) => ({
+      col,
+      was: { ...col, itemIds: new Set(col.itemIds) },
+    }));
+    return () => {
+      this.items.clear();
+      for (const { item, was } of items) {
+        this.items.set(was.id, Object.assign(item, was));
+      }
+      this.collections.clear();
+      for (const { col, was } of collections) {
+        this.collections.set(was.id, Object.assign(col, was));
+      }
+    };
   }
 
   installGlobals(): void {
@@ -524,7 +645,7 @@ function installMockGlobals(env: MockZoteroEnv): void {
     constructor(itemType?: string) {
       super(env, {
         itemType: itemType ?? "journalArticle",
-        dateModified: formatSqlUtc(new Date()),
+        dateAdded: formatSqlUtc(new Date()),
       });
     }
     override async save(opts?: {
@@ -551,7 +672,7 @@ function installMockGlobals(env: MockZoteroEnv): void {
 
   class BoundCollection extends MockZoteroCollection {
     constructor() {
-      super(env, { name: "", dateModified: formatSqlUtc(new Date()) });
+      super(env, { name: "" });
     }
   }
 
@@ -591,10 +712,9 @@ function installMockGlobals(env: MockZoteroEnv): void {
               ok = false;
             }
           } else if (cond.condition === "title") {
-            if (
-              item.getField("title").trim().toLowerCase() !==
-              cond.value.trim().toLowerCase()
-            ) {
+            // Searching for a base field covers the fields that map to it.
+            const title = item.getField("title", false, true);
+            if (title.toLowerCase() !== cond.value.trim().toLowerCase()) {
               ok = false;
             }
           }
@@ -632,6 +752,12 @@ function installMockGlobals(env: MockZoteroEnv): void {
           return env.zoteroSyncInProgress;
         },
       },
+      Data: {
+        Local: {
+          hasCredentials: () => env.zoteroSyncCredentials,
+          getLastSyncTime: () => env.zoteroLastSync,
+        },
+      },
     },
     Prefs: {
       get(key: string): unknown {
@@ -666,6 +792,22 @@ function installMockGlobals(env: MockZoteroEnv): void {
     ItemTypes: {
       getName(id: number): string {
         return env.itemTypeMap.get(id) ?? "journalArticle";
+      },
+      getID(name: string): number | false {
+        return ZOTERO_FIELDS.has(name) && env.getItemTypeID(name);
+      },
+    },
+    // An item type and its main role share a number here
+    CreatorTypes: {
+      getName(id: number | false): string {
+        const roles = ZOTERO_CREATOR_TYPES.get(
+          env.itemTypeMap.get(Number(id)) ?? "",
+        );
+        return roles?.[0] ?? "";
+      },
+      getPrimaryIDForType(itemTypeID: number): number | false {
+        const type = env.itemTypeMap.get(itemTypeID) ?? "";
+        return ZOTERO_CREATOR_TYPES.has(type) && itemTypeID;
       },
     },
     Items: {
@@ -722,10 +864,14 @@ function installMockGlobals(env: MockZoteroEnv): void {
       },
       getByLibrary(
         libraryID: number,
-        _recursive?: boolean,
+        recursive = false,
+        includeTrashed = false,
       ): MockZoteroCollection[] {
         return Array.from(env.collections.values()).filter(
-          (c) => c.libraryID === libraryID,
+          (c) =>
+            c.libraryID === libraryID &&
+            (recursive || !c.parentKey) &&
+            (includeTrashed || !c.deleted),
         );
       },
       getByLibraryAndKey(
@@ -767,18 +913,17 @@ function installMockGlobals(env: MockZoteroEnv): void {
           const data = env.files.get(opts.file) ?? new Uint8Array();
           const storedPath = `/zotero-storage/${env.nextId()}/${filename}`;
           env.files.set(storedPath, data);
+          const parent = env.items.get(opts.parentItemID);
           const att = env.addItem({
             libraryID: opts.libraryID,
             itemType: "attachment",
+            parentKey: parent?.key,
             filePath: storedPath,
             attachmentFilename: filename,
             attachmentContentType: opts.contentType,
             dateModified: formatSqlUtc(new Date()),
           });
-          const parent = env.items.get(opts.parentItemID);
-          if (parent) {
-            parent.attachments.push(att.id);
-          }
+          parent?.attachments.push(att.id);
           return att;
         });
       },

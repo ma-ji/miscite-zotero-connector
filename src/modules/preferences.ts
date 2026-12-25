@@ -1,12 +1,24 @@
 import { MisciteApiClient } from "./miscite-api";
+import { describeError, getDialogParent } from "./sync-messages";
 import { getLastSyncStatus, getPref } from "./sync-state";
-import { isSyncInProgress, subscribeSyncState } from "../hooks";
+import {
+  getSyncedItemCount,
+  isSyncInProgress,
+  subscribeSyncState,
+} from "../hooks";
 import { getString } from "../utils/locale";
 import { config } from "../../package.json";
+
+const ACCOUNT_URL = "https://miscite.review/account#api-tokens";
+const ATTENTION_STYLE = "color: #b91c1c; font-weight: 600;";
 
 export function registerPrefsScripts(_win: Window): void {
   const doc = _win.document;
   const prefix = `zotero-prefpane-${config.addonRef}`;
+
+  doc
+    .getElementById(`${prefix}-open-account`)
+    ?.addEventListener("command", () => Zotero.launchURL(ACCOUNT_URL));
 
   const testBtn = doc.getElementById(`${prefix}-test-connection`);
   if (testBtn) {
@@ -20,7 +32,7 @@ export function registerPrefsScripts(_win: Window): void {
     | null;
   if (syncBtn) {
     syncBtn.addEventListener("command", () => {
-      addon.hooks.onPrefsEvent("sync", {});
+      addon.hooks.onPrefsEvent("sync", { window: _win });
     });
   }
 
@@ -29,7 +41,7 @@ export function registerPrefsScripts(_win: Window): void {
     | null;
   if (fullSyncBtn) {
     fullSyncBtn.addEventListener("command", () => {
-      addon.hooks.onPrefsEvent("fullSync", {});
+      addon.hooks.onPrefsEvent("fullSync", { window: _win });
     });
   }
 
@@ -58,10 +70,42 @@ export function registerPrefsScripts(_win: Window): void {
 
     if (statusEl) {
       if (busy) {
-        statusEl.textContent = getString("status-syncing");
+        const count = getSyncedItemCount();
+        statusEl.textContent =
+          count > 0
+            ? getString("status-syncing-count", { args: { count } })
+            : getString("status-syncing");
         statusEl.removeAttribute("style");
       } else if (!status) {
         statusEl.textContent = "";
+        statusEl.removeAttribute("style");
+      } else if (status.message) {
+        statusEl.textContent = getString("status-message", {
+          args: { message: status.message },
+        });
+        statusEl.setAttribute("style", ATTENTION_STYLE);
+      } else if (status.held) {
+        statusEl.textContent = getString("status-held", {
+          args: { count: status.held },
+        });
+        statusEl.setAttribute("style", ATTENTION_STYLE);
+      } else if (status.ok && status.awaited) {
+        statusEl.textContent = getString("status-awaited", {
+          args: { count: status.awaited },
+        });
+        statusEl.removeAttribute("style");
+      } else if (status.ok && status.awaitedDeletes) {
+        statusEl.textContent = getString("status-awaited-deletes", {
+          args: { count: status.awaitedDeletes },
+        });
+        statusEl.removeAttribute("style");
+      } else if (status.ok && status.duplicates) {
+        statusEl.textContent = getString("status-duplicates", {
+          args: {
+            count: status.duplicates,
+            titles: status.duplicateTitles?.join("; ") ?? "",
+          },
+        });
         statusEl.removeAttribute("style");
       } else if (status.ok) {
         statusEl.textContent = getString("status-ok", {
@@ -72,16 +116,14 @@ export function registerPrefsScripts(_win: Window): void {
           },
         });
         statusEl.removeAttribute("style");
-      } else if (status.message) {
-        statusEl.textContent = getString("status-failed", {
-          args: { error: status.message },
-        });
-        statusEl.setAttribute("style", "color: #b91c1c; font-weight: 600;");
       } else {
-        statusEl.textContent = getString("status-errors", {
-          args: { errors: status.errors },
-        });
-        statusEl.setAttribute("style", "color: #b91c1c; font-weight: 600;");
+        const { errors, failedTitles } = status;
+        statusEl.textContent = failedTitles?.length
+          ? getString("status-errors-titles", {
+              args: { errors, titles: failedTitles.join("; ") },
+            })
+          : getString("status-errors", { args: { errors } });
+        statusEl.setAttribute("style", ATTENTION_STYLE);
       }
     }
   };
@@ -91,29 +133,11 @@ export function registerPrefsScripts(_win: Window): void {
   _win.addEventListener("unload", unsubscribe, { once: true });
 }
 
-function _getAlertParentWindow(
-  prefWin?: Window,
-): Parameters<typeof Services.prompt.alert>[0] {
-  if (prefWin && !(prefWin as Window & { closed?: boolean }).closed) {
-    return prefWin as unknown as Parameters<typeof Services.prompt.alert>[0];
-  }
-  if (
-    typeof Zotero !== "undefined" &&
-    typeof Zotero.getMainWindow === "function"
-  ) {
-    const mainWin = Zotero.getMainWindow();
-    if (mainWin) {
-      return mainWin as unknown as Parameters<typeof Services.prompt.alert>[0];
-    }
-  }
-  return Services.wm.getMostRecentWindow("navigator:browser");
-}
-
 async function onTestConnection(prefWin?: Window): Promise<void> {
   const token = ((getPref("apiToken") as string) || "").trim();
   if (!token) {
     Services.prompt.alert(
-      _getAlertParentWindow(prefWin),
+      getDialogParent(prefWin),
       getString("connection-failed-title"),
       getString("connection-no-token"),
     );
@@ -126,7 +150,7 @@ async function onTestConnection(prefWin?: Window): Promise<void> {
     ztoolkit.log(`Connection successful: ${result.email}`);
 
     Services.prompt.alert(
-      _getAlertParentWindow(prefWin),
+      getDialogParent(prefWin),
       getString("connection-success-title"),
       getString("connection-success-message", {
         args: { email: result.email },
@@ -136,11 +160,9 @@ async function onTestConnection(prefWin?: Window): Promise<void> {
     ztoolkit.log(`Connection test failed: ${err}`);
 
     Services.prompt.alert(
-      _getAlertParentWindow(prefWin),
+      getDialogParent(prefWin),
       getString("connection-failed-title"),
-      getString("connection-failed-message", {
-        args: { error: err instanceof Error ? err.message : String(err) },
-      }),
+      describeError(err),
     );
   }
 }

@@ -186,132 +186,145 @@ describe("file-sync hardening (allowlist, 50 MiB, single-read, replace, sanitize
     assert.equal(uploadAttempts, 1);
   });
 
-  it("re-downloads when server replaces a file in place (same id, new sha256) or local attachment is missing", async () => {
-    const oldBytes = new TextEncoder().encode("old pdf v1");
-    const newBytes = new TextEncoder().encode("new pdf v2");
-    const oldPath = "/zotero/v1.pdf";
-    env.files.set(oldPath, oldBytes);
-
-    const oldAtt = env.addItem({
-      key: "ATT_V1",
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const remoteFile = (id: number, filename: string, text: string) => ({
+    id,
+    item_id: 1,
+    filename,
+    content_type: "application/pdf",
+    file_size: encode(text).byteLength,
+    sha256: sha256Of(encode(text)),
+    source: "upload",
+    created_at: "2026-06-01T12:00:00Z",
+  });
+  const answer = (data: ReturnType<typeof remoteFile>[], extra = {}) => ({
+    data,
+    server_time: "2026-06-01T12:00:00Z",
+    has_more: false,
+    ...extra,
+  });
+  const addPdf = (key: string, filename: string, text: string) => {
+    env.files.set(`/zotero/${key}.pdf`, encode(text));
+    return env.addItem({
+      key,
       itemType: "attachment",
-      filePath: oldPath,
-      attachmentFilename: "paper.pdf",
+      filePath: `/zotero/${key}.pdf`,
+      attachmentFilename: filename,
     });
-    const parent = env.addItem({ attachments: [oldAtt.id] });
+  };
 
-    // Legacy string entry pointing to ATT_V1 (v1 bytes) while server now has v2 under SAME id m77
-    env.setPref("fileKeyMap", JSON.stringify({ m77: "ATT_V1" }));
-
+  it("downloads a file that got the number of another one, and keeps the copy in Zotero", async () => {
+    const old = addPdf("ATT_V1", "paper.pdf", "old pdf v1");
+    const parent = env.addItem({ attachments: [old.id] });
+    const sha256 = sha256Of(encode("old pdf v1"));
+    env.setPref(
+      "fileKeyMap",
+      JSON.stringify({ m77: { key: "ATT_V1", sha256 } }),
+    );
+    // A file on the server never changes, so a backup must have been restored.
+    const remote = remoteFile(77, "../weird/paper:v2.pdf", "new pdf v2");
     const api = makeApi({
-      listItemFiles: async () => ({
-        data: [
-          {
-            id: 77,
-            item_id: 1,
-            filename: "../weird/paper:v2.pdf",
-            content_type: "application/pdf",
-            file_size: newBytes.byteLength,
-            sha256: sha256Of(newBytes),
-            source: "upload",
-            created_at: "2026-06-01T12:00:00Z",
-          },
-        ],
-        server_time: "2026-06-01T12:00:00Z",
-        has_more: false,
-      }),
-      downloadFile: async () => newBytes,
+      listItemFiles: async () => answer([remote]),
+      downloadFile: async () => encode("new pdf v2"),
     });
 
     const res = await pullFiles(api, 1, parent as unknown as Zotero.Item, 1);
-    assert.equal(res.errors, 0);
-    assert.equal(res.downloaded, 1);
-    assert.equal(oldAtt.deleted, true);
 
-    const fmap = getFileKeyMap();
-    const newKey = getFileEntryKey(fmap["m77"]);
+    assert.deepEqual(res, { downloaded: 1, errors: 0 });
+    assert.equal(old.deleted, false);
+    const entry = getFileKeyMap()["m77"];
+    const newKey = getFileEntryKey(entry);
     assert.ok(newKey && newKey !== "ATT_V1");
-    assert.equal(getFileEntrySha256(fmap["m77"]), sha256Of(newBytes));
-
-    // Verify sanitized filename was used during import
+    assert.equal(getFileEntrySha256(entry), remote.sha256);
     const imported = Array.from(env.items.values()).find(
       (i) => i.key === newKey,
     );
     assert.equal(imported?.attachmentFilename, "paper_v2.pdf");
   });
 
-  it("uploads edited same-named local file and deletes stale remote row instead of blindly re-linking by filename", async () => {
-    const editedBytes = new TextEncoder().encode("edited pdf v2");
-    const path = "/zotero/paper.pdf";
-    env.files.set(path, editedBytes);
+  it("keeps a PDF that was changed outside Zotero after an old version of the connector had synced it", async () => {
+    const mine = addPdf("ATT_MINE", "paper.pdf", "pdf with my comments");
+    const parent = env.addItem({ attachments: [mine.id] });
+    env.setPref("fileKeyMap", JSON.stringify({ m77: "ATT_MINE" }));
+    const remote = remoteFile(77, "paper.pdf", "pdf");
+    const api = makeApi({ listItemFiles: async () => answer([remote]) });
 
-    const att = env.addItem({
-      key: "ATT_EDITED",
-      itemType: "attachment",
-      filePath: path,
-      attachmentFilename: "paper.pdf",
+    const res = await pullFiles(api, 1, parent as unknown as Zotero.Item, 1);
+
+    assert.deepEqual(res, { downloaded: 0, errors: 0 });
+    assert.equal(mine.deleted, false);
+    const entry = getFileKeyMap()["m77"];
+    assert.equal(getFileEntryKey(entry), "ATT_MINE");
+    assert.equal(getFileEntrySha256(entry), remote.sha256);
+  });
+
+  it("keeps the outdated copies until every replacement has been downloaded", async () => {
+    const attachments = [77, 78].map((id) =>
+      addPdf(`OLD_${id}`, `${id}.pdf`, `old ${id}`),
+    );
+    const parent = env.addItem({ attachments: attachments.map((a) => a.id) });
+    const entry = (id: number) => ({
+      key: `OLD_${id}`,
+      sha256: sha256Of(encode(`old ${id}`)),
+      itemId: 1,
     });
-    const parent = env.addItem({ attachments: [att.id] });
-
-    const deletedIds: number[] = [];
-    let uploadedBytes: Uint8Array | null = null;
+    env.setPref(
+      "fileKeyMap",
+      JSON.stringify({ m77: entry(77), m78: entry(78) }),
+    );
+    let isBroken = true;
+    const asked: number[][] = [];
     const api = makeApi({
-      listItemFiles: async () => ({
-        data: [
-          {
-            id: 10,
-            item_id: 1,
-            filename: "paper.pdf",
-            content_type: "application/pdf",
-            file_size: 5,
-            sha256: sha256Of("stale server v1"),
-            source: "upload",
-            created_at: "2026-05-01T00:00:00Z",
-          },
-        ],
-        server_time: "2026-06-01T12:00:00Z",
-        has_more: false,
-      }),
-      uploadFile: async (
-        itemId: number,
-        filename: string,
-        _ct: string,
-        data: Uint8Array,
-      ) => {
-        uploadedBytes = data;
-        return {
-          data: {
-            id: 11,
-            item_id: itemId,
-            filename,
-            content_type: "application/pdf",
-            file_size: data.byteLength,
-            sha256: sha256Of(data),
-            source: "upload",
-            created_at: "2026-06-01T12:00:00Z",
-          },
-          item_updated_at: "2026-06-01T12:00:01Z",
-          server_time: "2026-06-01T12:00:01Z",
-          has_more: false,
-        };
+      listItemFiles: async (_itemId: number, knownIds: number[] = []) => {
+        asked.push([...knownIds].sort());
+        return answer(
+          [87, 88].map((id) => remoteFile(id, `${id - 10}.pdf`, `new ${id}`)),
+          { deleted_ids: knownIds.filter((id) => id < 80) },
+        );
       },
-      deleteFile: async (id: number) => {
-        deletedIds.push(id);
-        return {
-          ok: true,
-          item_updated_at: "2026-06-01T12:00:02Z",
-          server_time: "2026-06-01T12:00:02Z",
-        };
+      downloadFile: async (id: number) => {
+        if (id === 88 && isBroken) throw new Error("HTTP 500");
+        return encode(`new ${id}`);
+      },
+    });
+    const pull = () => pullFiles(api, 1, parent as unknown as Zotero.Item, 1);
+    const areTrashed = () => attachments.map((a) => a.deleted);
+
+    assert.deepEqual(await pull(), { downloaded: 1, errors: 1 });
+    assert.deepEqual(areTrashed(), [false, false]);
+    // Without a mapping they would be uploaded again.
+    assert.equal(getFileEntryKey(getFileKeyMap()["m78"]), "OLD_78");
+
+    isBroken = false;
+    assert.deepEqual(await pull(), { downloaded: 1, errors: 0 });
+    assert.deepEqual(areTrashed(), [true, true]);
+    assert.deepEqual(Object.keys(getFileKeyMap()).sort(), ["m87", "m88"]);
+    assert.deepEqual(asked, [
+      [77, 78],
+      [77, 78, 87],
+    ]);
+  });
+
+  it("uploads a PDF next to one of the same name that Zotero never had", async () => {
+    const mine = addPdf("ATT_MINE", "paper.pdf", "my scan");
+    const parent = env.addItem({ attachments: [mine.id] });
+    const uploads: string[] = [];
+    const api = makeApi({
+      deleteFile: async () => assert.fail("that PDF is not ours to delete"),
+      listItemFiles: async () =>
+        answer([remoteFile(10, "paper.pdf", "from the publisher")]),
+      uploadFile: async (_itemId, filename, _type, data) => {
+        const text = new TextDecoder().decode(data);
+        uploads.push(text);
+        return { ...answer([]), data: remoteFile(11, filename, text) };
       },
     });
 
     const res = await pushFiles(api, 1, parent as unknown as Zotero.Item);
-    assert.equal(res.errors, 0);
-    assert.equal(res.uploaded, 1);
-    assert.equal(res.maxUpdatedAt, "2026-06-01T12:00:02Z");
-    assert.deepEqual(uploadedBytes, editedBytes);
-    assert.deepEqual(deletedIds, [10]);
-    assert.equal(getFileEntryKey(getFileKeyMap()["m11"]), "ATT_EDITED");
+
+    assert.deepEqual(res, { uploaded: 1, errors: 0 });
+    assert.deepEqual(uploads, ["my scan"]);
+    assert.equal(getFileEntryKey(getFileKeyMap()["m11"]), "ATT_MINE");
     assert.equal(getFileKeyMap()["m10"], undefined);
   });
 

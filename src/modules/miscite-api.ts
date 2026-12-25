@@ -7,6 +7,13 @@ import { log } from "./utils";
 
 export const JSON_REQUEST_TIMEOUT_MS = 30_000;
 export const FILE_REQUEST_TIMEOUT_MS = 120_000;
+/** Slowest connection (about 0.8 Mbit/s) that a large file must get through. */
+const MIN_FILE_BYTES_PER_MS = 100;
+
+/** The timeout covers the whole transfer, so it has to grow with the file. */
+function fileTimeoutMs(bytes: number): number {
+  return FILE_REQUEST_TIMEOUT_MS + Math.round(bytes / MIN_FILE_BYTES_PER_MS);
+}
 
 const DEFAULT_MAX_RETRIES = 3;
 const BASE_BACKOFF_MS = 500;
@@ -15,6 +22,11 @@ const MAX_RETRY_AFTER_MS = 30_000;
 
 const RETRYABLE_IDEMPOTENT_STATUSES = new Set([429, 502, 503, 504]);
 const RETRYABLE_POST_STATUSES = new Set([429, 503]);
+/** Answers that are about the token or the server, not about one request. */
+const OUTAGE_STATUSES = new Set([401, 429, 502, 503, 504]);
+const ACCOUNT_PATH = "/me";
+/** Most file IDs the server takes in one question. */
+const MAX_KNOWN_FILE_IDS = 500;
 
 export interface MisciteApiClientOptions {
   sleep?: (ms: number) => Promise<void>;
@@ -22,7 +34,7 @@ export interface MisciteApiClientOptions {
   maxRetries?: number;
 }
 
-function defaultSleep(ms: number): Promise<void> {
+export function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     if (
       typeof Zotero !== "undefined" &&
@@ -221,7 +233,7 @@ export function parseRetryAfterMs(
   return null;
 }
 
-function isNetworkOrTimeoutError(err: unknown): boolean {
+export function isNetworkOrTimeoutError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as {
     status?: unknown;
@@ -272,6 +284,11 @@ export interface MisciteItem {
   cited_by_count: number | null;
   fwci: number | null;
   payload: Record<string, unknown>;
+  /**
+   * What the user has typed or corrected, by field: what it was before, and
+   * when (null: never since the reference was added to Zotero).
+   */
+  corrections?: Partial<Record<string, { was: unknown; at: string | null }>>;
   collection_ids: number[];
   zotero_item_key?: string | null;
   collections_updated_at?: string | null;
@@ -326,13 +343,18 @@ export interface ApiEnvelope<T> {
   ignored_collection_ids?: number[];
 }
 
-export interface CreateItemRequest extends Partial<MisciteItem> {
+interface ItemRequest extends Partial<MisciteItem> {
+  /** When the user last edited it; null if never since it was added. */
+  edited_at?: string | null;
+}
+
+export interface CreateItemRequest extends ItemRequest {
   collection_mode?: "merge" | "replace";
   allow_resurrect?: boolean;
   force_relink?: boolean;
 }
 
-export interface UpdateItemRequest extends Partial<MisciteItem> {
+export interface UpdateItemRequest extends ItemRequest {
   force_relink?: boolean;
   clear_fields?: string[];
 }
@@ -372,6 +394,8 @@ export class MisciteApiClient {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly random: () => number;
   private readonly maxRetries: number;
+  /** Set once the server stops answering: later requests fail unsent. */
+  private outage: unknown = null;
 
   constructor(options: MisciteApiClientOptions = {}) {
     this.token = ((getPref("apiToken") as string) || "").trim();
@@ -389,17 +413,50 @@ export class MisciteApiClient {
     return this.token;
   }
 
+  /**
+   * When a request fails for a reason that may stop all others too, ask for the
+   * account, the smallest request there is. If that fails as well, give up for
+   * the rest of this sync. A laptop that goes offline half-way would otherwise
+   * fail item by item, and wait before every retry.
+   */
+  private async _checkForOutage(url: string, err: unknown): Promise<void> {
+    const status = extractHttpStatus(err);
+    const mayAffectAll =
+      status === null
+        ? isNetworkOrTimeoutError(err)
+        : OUTAGE_STATUSES.has(status);
+    if (!mayAffectAll) return;
+    if (url.endsWith(ACCOUNT_PATH)) {
+      this.outage = err;
+      return;
+    }
+    try {
+      await this.testConnection();
+    } catch {
+      // Remembered in `this.outage`
+    }
+  }
+
   private async _httpRequestWithRetry(
     method: string,
     url: string,
     options: Parameters<typeof Zotero.HTTP.request>[2],
   ): Promise<XMLHttpRequest> {
+    if (this.outage) throw this.outage;
+    // Zotero repeats a request that got a 5xx answer, POST included, for up to
+    // an hour unless told otherwise. This client decides itself what to repeat.
+    const requestOptions = {
+      ...options,
+      errorDelayMax: 0,
+      noRetryOnThrottle: true,
+    };
     let attempt = 0;
     while (true) {
       try {
-        return await Zotero.HTTP.request(method, url, options);
+        return await Zotero.HTTP.request(method, url, requestOptions);
       } catch (err) {
         if (attempt >= this.maxRetries || !isRetryableError(method, err)) {
+          await this._checkForOutage(url, err);
           throw err;
         }
         const status = extractHttpStatus(err);
@@ -457,7 +514,7 @@ export class MisciteApiClient {
     user_id: string;
     email: string;
   }> {
-    return this.request("GET", "/me");
+    return this.request("GET", ACCOUNT_PATH);
   }
 
   async listItems(
@@ -542,11 +599,22 @@ export class MisciteApiClient {
     });
   }
 
-  async listItemFiles(itemId: number): Promise<ApiEnvelope<MisciteFile[]>> {
-    return this.request("GET", `/items/${itemId}/files`);
+  /**
+   * The files of an item. `deleted_ids` of the answer names those of `knownIds`
+   * that the user deleted; any other file missing from the list got lost. A
+   * server that does not know the question leaves `deleted_ids` out.
+   */
+  async listItemFiles(
+    itemId: number,
+    knownIds: number[] = [],
+  ): Promise<ApiEnvelope<MisciteFile[]>> {
+    const query = knownIds.length
+      ? `?known_ids=${knownIds.slice(0, MAX_KNOWN_FILE_IDS).join(",")}`
+      : "";
+    return this.request("GET", `/items/${itemId}/files${query}`);
   }
 
-  async downloadFile(fileId: number): Promise<Uint8Array> {
+  async downloadFile(fileId: number, fileSize = 0): Promise<Uint8Array> {
     const token = this._requireToken();
     const url = `${this.baseUrl}/api/v1/sync` + `/files/${fileId}/download`;
     const response = await this._httpRequestWithRetry("GET", url, {
@@ -554,7 +622,7 @@ export class MisciteApiClient {
         Authorization: `Bearer ${token}`,
       },
       responseType: "arraybuffer",
-      timeout: FILE_REQUEST_TIMEOUT_MS,
+      timeout: fileTimeoutMs(fileSize),
     });
     const raw = response.response as unknown;
     if (ArrayBuffer.isView(raw)) {
@@ -609,7 +677,7 @@ export class MisciteApiClient {
       },
       body: body.buffer as unknown as string,
       responseType: "json",
-      timeout: FILE_REQUEST_TIMEOUT_MS,
+      timeout: fileTimeoutMs(data.length),
     });
     return response.response as ApiEnvelope<MisciteFile>;
   }

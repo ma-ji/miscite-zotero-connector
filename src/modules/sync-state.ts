@@ -1,10 +1,12 @@
 import { config } from "../../package.json";
 import { clearPref, getPref, setPref } from "../utils/prefs";
+import { defaultSleep } from "./miscite-api";
 import { log } from "./utils";
 
 export { getPref, setPref };
 
 export const SYNC_STATE_FILENAME = "miscite-connector-state.json";
+const WRITE_INTERVAL_MS = 1000;
 
 export const LEGACY_SYNC_STATE_PREF_KEYS = [
   "lastSyncTime",
@@ -40,6 +42,12 @@ export interface FileKeyMapRecord {
   sha256?: string | null;
   /** Additional duplicate local attachment keys on the same item matching this server file. */
   extraKeys?: string[];
+  /**
+   * miscite item that has this file. The attachment may live elsewhere by now:
+   * merging duplicates in Zotero moves it to the item that is kept. Unknown in
+   * entries written before this field existed, until the server lists the file.
+   */
+  itemId?: number;
 }
 
 export type FileKeyMapEntry = string | FileKeyMapRecord;
@@ -59,6 +67,14 @@ export interface CollectionMetaMap {
   [key: string]: CollectionMeta;
 }
 
+/** In `localFields`: the field was filled, its text at that time is not known. */
+export const UNKNOWN_TEXT = "?";
+
+/**
+ * What the last sync left of a linked reference on either side. Zotero may
+ * return a text in another form than it was given, so each side is compared
+ * with its own past only: that the two differ is no edit.
+ */
 export interface ItemSyncSnapshotEntry {
   /** Server `updated_at` as of the last clean sync for this item. */
   serverUpdatedAt: string;
@@ -66,18 +82,44 @@ export interface ItemSyncSnapshotEntry {
   serverCollectionsUpdatedAt: string;
   /** Sorted editable (non-locked, non-default) miscite collection IDs. */
   collectionIds: number[];
-  /** Whole-second floored epoch ms of Zotero effective modified date. */
-  localModifiedMs: number;
-  /** Sorted clearable field names that were non-empty at last sync. */
-  populatedFields: string[];
+  /**
+   * `getLocalVersion` of the Zotero item when its content was last read or
+   * written, so a later edit shows even after the computer's clock ran fast.
+   */
+  localVersion?: string;
+  /** What version 0.3.3 has instead: the item's last edit in epoch ms. */
+  localModifiedMs?: number;
   /** Whether the item was inside the miscite.review subtree at last sync (legacy alias for inMisciteSubtree). */
   inRoot: boolean;
   /** Whether the item belonged to the miscite.review subtree (root or any subcollection) at last sync. */
   inMisciteSubtree?: boolean;
   /** Whether the item belonged to server-managed "Own publications" at last sync. */
   isOwnPublication?: boolean;
+  /**
+   * Fingerprint of each field on miscite at the last sync. Missing in state
+   * files of version 0.3.3.
+   */
+  serverFields?: Record<string, string>;
+  /** The same for the fields in Zotero: "" if empty, or `UNKNOWN_TEXT`. */
+  localFields: Record<string, string>;
+  /**
+   * The Zotero key that miscite has for the reference, if it is that of the
+   * copy on another computer. An edit is sent under that key.
+   */
+  otherKey?: string;
+  /**
+   * `detailsFingerprint` of what miscite has of volume, pages, editors and so
+   * on. A push sends them again when they change.
+   */
+  sentDetails?: string;
+  /**
+   * Written after the last pull. The website may have got a file in between,
+   * which the answer does not tell: the next pull lists the files.
+   */
+  mayHaveNewFiles?: boolean;
 }
 
+/** A Zotero item whose work is on miscite already, as another Zotero item. */
 export interface DeferredConflictEntry {
   mapKey: string;
   winnerKey: string;
@@ -98,12 +140,26 @@ export type CollectionSyncSnapshotMap = Record<
 >;
 
 export interface LastSyncStatus {
+  /** End of the last sync that ran through, or "" when none has yet. */
   at: string;
   ok: boolean;
   created: number;
   updated: number;
   deleted: number;
   errors: number;
+  /** The first few references that could not be synced completely. */
+  failedTitles?: string[];
+  /** Deletes that wait for the user's confirmation. */
+  held?: number;
+  /** References that Zotero Sync still has to bring from another computer. */
+  awaited?: number;
+  /** References deleted on miscite that stay until Zotero Sync has run. */
+  awaitedDeletes?: number;
+  /** References that are in Zotero twice; only one of each is on miscite. */
+  duplicates?: number;
+  /** The first few of them. */
+  duplicateTitles?: string[];
+  /** Why the sync did not run through, in the user's language. */
   message?: string;
 }
 
@@ -113,25 +169,46 @@ export interface DeleteQueueEntry {
   ts: number;
 }
 
+/**
+ * What the user wants to happen with deletes that are too many to pass on
+ * unasked, by `item:m<id>` or `file:m<id>`: not decided yet, or bring back.
+ */
+export type HeldDeletes = Record<string, "later" | "keep">;
+
 export interface SyncStateFileData {
   version: 1;
+  /** miscite account the mappings below belong to. */
+  accountId: string;
+  /** Zotero key of the miscite.review folder at the last sync. */
+  rootCollectionKey: string;
   lastSyncTime: string;
   pushWatermark: string;
   itemKeyMap: KeyMap;
   collectionKeyMap: KeyMap;
   collectionMetaMap: CollectionMetaMap;
   fileKeyMap: FileKeyMap;
-  noteKeyMap: Record<string, string>;
   itemSyncSnapshot: ItemSyncSnapshotMap;
+  /** By Zotero key: what was sent last, if miscite's answer did not arrive. */
+  unansweredItems: ItemSyncSnapshotMap;
   collectionSyncSnapshot: CollectionSyncSnapshotMap;
   pendingZoteroKeys: Record<string, string>;
   pendingZoteroColKeys: Record<string, string>;
+  /** Folders new in Zotero; the references in them still have to be filed. */
+  arrivedCollectionIds: number[];
+  /** A sync has begun to link things with miscite, and not ended yet. */
+  isSyncOpen: boolean;
   deferredConflictKeys: DeferredConflictMap;
+  /** Zotero items that the user wants back, here and on miscite. */
   restoredItemKeys: string[];
+  restoredCollectionKeys: string[];
+  /** Zotero items whose removal is done, here and on miscite. */
+  removedItemKeys: string[];
   deleteQueue: DeleteQueueEntry[];
+  heldDeletes: HeldDeletes;
   retryPullIds: number[];
   retryPushKeys: string[];
   dirtyCollectionItemKeys: string[];
+  /** When the user touched these items and the `restoredCollectionKeys` last. */
   dirtyCollectionItemTimes: Record<string, number>;
   skippedFileHashes: Record<string, string>;
 }
@@ -180,27 +257,36 @@ let _stateFilePath: string | null = null;
 let _dirty = false;
 let _writeScheduled = false;
 let _writeInFlight: Promise<void> | null = null;
+let _lastWriteAt = 0;
+/** What the state file has: a sync that changes nothing writes nothing. */
+let _writtenJson = "";
 let _generation = 0;
-let _lastFieldJson: Partial<Record<SyncStateField, string>> = {};
 const _preInitTouchedFields = new Set<SyncStateField>();
 
 function createEmptySyncState(): SyncStateFileData {
   return {
     version: 1,
+    accountId: "",
+    rootCollectionKey: "",
     lastSyncTime: "",
     pushWatermark: "",
     itemKeyMap: {},
     collectionKeyMap: {},
     collectionMetaMap: {},
     fileKeyMap: {},
-    noteKeyMap: {},
     itemSyncSnapshot: {},
+    unansweredItems: {},
     collectionSyncSnapshot: {},
     pendingZoteroKeys: {},
     pendingZoteroColKeys: {},
+    arrivedCollectionIds: [],
+    isSyncOpen: false,
     deferredConflictKeys: {},
     restoredItemKeys: [],
+    restoredCollectionKeys: [],
+    removedItemKeys: [],
     deleteQueue: [],
+    heldDeletes: {},
     retryPullIds: [],
     retryPushKeys: [],
     dirtyCollectionItemKeys: [],
@@ -314,25 +400,13 @@ function normalizeFileKeyMapValue(raw: unknown): FileKeyMap {
           typeof rec.sha256 === "string" && rec.sha256.length > 0
             ? rec.sha256
             : null;
-        out[k] =
-          extra.length > 0
-            ? { key: rec.key, sha256: sha, extraKeys: extra }
-            : { key: rec.key, sha256: sha };
+        out[k] = {
+          key: rec.key,
+          sha256: sha,
+          ...(extra.length > 0 && { extraKeys: extra }),
+          ...(typeof rec.itemId === "number" && { itemId: rec.itemId }),
+        };
       }
-    }
-  }
-  return out;
-}
-
-function normalizeNoteKeyMapValue(raw: unknown): Record<string, string> {
-  const parsed = parseRawJson(raw);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return {};
-  }
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof v === "string" && v.length > 0) {
-      out[k] = v;
     }
   }
   return out;
@@ -357,16 +431,30 @@ function normalizeCollectionMetaMapValue(raw: unknown): CollectionMetaMap {
   return out;
 }
 
-function normalizeItemSyncSnapshotValue(raw: unknown): ItemSyncSnapshotMap {
+/** An entry as version 0.3.3 wrote it, with the names of the filled fields. */
+type OldSnapshotEntry = Partial<ItemSyncSnapshotEntry> & {
+  populatedFields?: unknown;
+};
+
+function normalizeItemSyncSnapshotValue(
+  raw: unknown,
+  /** Of version 0.3.3: the items that had a note in Zotero, and its key. */
+  noteKeyMap?: unknown,
+): ItemSyncSnapshotMap {
   const parsed = parseRawJson(raw);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {};
   }
+  const syncedNotes = (parseRawJson(noteKeyMap) ?? {}) as KeyMap;
   const out: ItemSyncSnapshotMap = {};
   for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
     if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-    const entry = v as Partial<ItemSyncSnapshotEntry>;
+    const entry = v as OldSnapshotEntry;
     const inSubtree = Boolean(entry.inMisciteSubtree ?? entry.inRoot);
+    const filled = Array.isArray(entry.populatedFields)
+      ? entry.populatedFields.map(String)
+      : [];
+    if (syncedNotes[k]) filled.push("notes");
     out[k] = {
       serverUpdatedAt:
         typeof entry.serverUpdatedAt === "string" ? entry.serverUpdatedAt : "",
@@ -380,20 +468,27 @@ function normalizeItemSyncSnapshotValue(raw: unknown): ItemSyncSnapshotMap {
               typeof id === "number" && Number.isInteger(id) && id > 0,
           )
         : [],
-      localModifiedMs:
-        typeof entry.localModifiedMs === "number" &&
-        Number.isFinite(entry.localModifiedMs)
-          ? entry.localModifiedMs
-          : 0,
-      populatedFields: Array.isArray(entry.populatedFields)
-        ? entry.populatedFields.filter(
-            (f): f is string => typeof f === "string" && f.length > 0,
-          )
-        : [],
+      localFields:
+        entry.localFields && typeof entry.localFields === "object"
+          ? { ...entry.localFields }
+          : Object.fromEntries(filled.map((field) => [field, UNKNOWN_TEXT])),
       inRoot: inSubtree,
       inMisciteSubtree: inSubtree,
       isOwnPublication: Boolean(entry.isOwnPublication),
     };
+    if (typeof entry.localVersion === "string") {
+      out[k].localVersion = entry.localVersion;
+    } else if (typeof entry.localModifiedMs === "number") {
+      out[k].localModifiedMs = entry.localModifiedMs;
+    }
+    if (entry.serverFields && typeof entry.serverFields === "object") {
+      out[k].serverFields = { ...entry.serverFields };
+    }
+    if (typeof entry.otherKey === "string") out[k].otherKey = entry.otherKey;
+    if (typeof entry.sentDetails === "string") {
+      out[k].sentDetails = entry.sentDetails;
+    }
+    if (entry.mayHaveNewFiles) out[k].mayHaveNewFiles = true;
   }
   return out;
 }
@@ -459,7 +554,7 @@ function normalizeDeferredConflictMapValue(raw: unknown): DeferredConflictMap {
   return out;
 }
 
-function normalizeRestoredItemKeysValue(raw: unknown): string[] {
+function normalizeRestoredKeysValue(raw: unknown): string[] {
   const parsed = parseRawJson(raw);
   if (!Array.isArray(parsed)) return [];
   return Array.from(
@@ -485,6 +580,14 @@ function normalizeDeleteQueueValue(raw: unknown): DeleteQueueEntry[] {
         ts: typeof e.ts === "number" && Number.isFinite(e.ts) ? e.ts : 0,
       });
     }
+  }
+  return out;
+}
+
+function normalizeHeldDeletesValue(raw: unknown): HeldDeletes {
+  const out: HeldDeletes = {};
+  for (const [key, answer] of Object.entries((raw ?? {}) as HeldDeletes)) {
+    if (answer === "later" || answer === "keep") out[key] = answer;
   }
   return out;
 }
@@ -547,6 +650,11 @@ function normalizeSyncStateFileData(
 ): SyncStateFileData {
   return {
     version: 1,
+    accountId: typeof raw.accountId === "string" ? raw.accountId : "",
+    rootCollectionKey:
+      typeof raw.rootCollectionKey === "string"
+        ? normalizeZoteroKey(raw.rootCollectionKey)
+        : "",
     lastSyncTime: typeof raw.lastSyncTime === "string" ? raw.lastSyncTime : "",
     pushWatermark:
       typeof raw.pushWatermark === "string" ? raw.pushWatermark : "",
@@ -554,8 +662,11 @@ function normalizeSyncStateFileData(
     collectionKeyMap: normalizeKeyMapValue(raw.collectionKeyMap),
     collectionMetaMap: normalizeCollectionMetaMapValue(raw.collectionMetaMap),
     fileKeyMap: normalizeFileKeyMapValue(raw.fileKeyMap),
-    noteKeyMap: normalizeNoteKeyMapValue(raw.noteKeyMap),
-    itemSyncSnapshot: normalizeItemSyncSnapshotValue(raw.itemSyncSnapshot),
+    itemSyncSnapshot: normalizeItemSyncSnapshotValue(
+      raw.itemSyncSnapshot,
+      raw.noteKeyMap,
+    ),
+    unansweredItems: normalizeItemSyncSnapshotValue(raw.unansweredItems),
     collectionSyncSnapshot: normalizeCollectionSyncSnapshotValue(
       raw.collectionSyncSnapshot,
     ),
@@ -563,11 +674,18 @@ function normalizeSyncStateFileData(
     pendingZoteroColKeys: normalizeNormalizedKeyRecord(
       raw.pendingZoteroColKeys,
     ),
+    arrivedCollectionIds: normalizeRetryPullIdsValue(raw.arrivedCollectionIds),
+    isSyncOpen: raw.isSyncOpen === true,
     deferredConflictKeys: normalizeDeferredConflictMapValue(
       raw.deferredConflictKeys,
     ),
-    restoredItemKeys: normalizeRestoredItemKeysValue(raw.restoredItemKeys),
+    restoredItemKeys: normalizeRestoredKeysValue(raw.restoredItemKeys),
+    restoredCollectionKeys: normalizeRestoredKeysValue(
+      raw.restoredCollectionKeys,
+    ),
+    removedItemKeys: normalizeRestoredKeysValue(raw.removedItemKeys),
     deleteQueue: normalizeDeleteQueueValue(raw.deleteQueue),
+    heldDeletes: normalizeHeldDeletesValue(raw.heldDeletes),
     retryPullIds: normalizeRetryPullIdsValue(raw.retryPullIds),
     retryPushKeys: normalizeStringListValue(raw.retryPushKeys),
     dirtyCollectionItemKeys: normalizeStringListValue(
@@ -632,13 +750,6 @@ function clearLegacySyncStatePrefs(): void {
   }
 }
 
-function rebuildSerializedCache(state: SyncStateFileData): void {
-  _lastFieldJson = {};
-  for (const key of LEGACY_SYNC_STATE_PREF_KEYS) {
-    _lastFieldJson[key] = JSON.stringify(state[key]);
-  }
-}
-
 function mergePreInitMutations(
   base: SyncStateFileData,
   preInit: SyncStateFileData,
@@ -697,25 +808,21 @@ async function writeStateAtomically(
   });
 }
 
-function drainPersistQueue(gen: number): Promise<void> {
-  if (gen !== _generation) return Promise.resolve();
-  if (_writeInFlight) {
-    return _writeInFlight;
-  }
+async function drainPersistQueue(gen: number): Promise<void> {
+  while (_writeInFlight) await _writeInFlight;
+  if (gen !== _generation || !_dirty || !_state || !_stateFilePath) return;
+  _dirty = false;
+  const snapshotJson = JSON.stringify(_state);
+  if (snapshotJson === _writtenJson) return;
+  const targetPath = _stateFilePath;
+  _lastWriteAt = Date.now();
   const run = (async () => {
-    while (_dirty && gen === _generation && _state && _stateFilePath) {
-      _dirty = false;
-      const snapshotJson = JSON.stringify(_state);
-      const targetPath = _stateFilePath;
-      try {
-        await writeStateAtomically(targetPath, snapshotJson);
-      } catch (err) {
-        if (gen === _generation) {
-          _dirty = true;
-        }
-        log(`Failed to persist sync state to ${targetPath}: ${err}`);
-        break;
-      }
+    try {
+      await writeStateAtomically(targetPath, snapshotJson);
+      if (gen === _generation) _writtenJson = snapshotJson;
+    } catch (err) {
+      if (gen === _generation) _dirty = true;
+      log(`Failed to persist sync state to ${targetPath}: ${err}`);
     }
   })();
   const tracked = run.finally(() => {
@@ -724,7 +831,7 @@ function drainPersistQueue(gen: number): Promise<void> {
     }
   });
   _writeInFlight = tracked;
-  return tracked;
+  await tracked;
 }
 
 function schedulePersist(): void {
@@ -737,7 +844,13 @@ function schedulePersist(): void {
   if (_writeScheduled) return;
   _writeScheduled = true;
   const gen = _generation;
-  Promise.resolve().then(() => {
+  // A change is written at once, unless there was a write just before: a sync
+  // changes the state with every reference, and the file holds all of them.
+  const wait = Math.min(
+    _lastWriteAt + WRITE_INTERVAL_MS - Date.now(),
+    WRITE_INTERVAL_MS, // the clock may have been set back
+  );
+  void (wait > 0 ? defaultSleep(wait) : Promise.resolve()).then(() => {
     if (gen !== _generation) return;
     _writeScheduled = false;
     void drainPersistQueue(gen);
@@ -750,7 +863,6 @@ function ensureStateSync(): SyncStateFileData {
     // memory WITHOUT clearing prefs (initSyncState handles disk load / atomic
     // migration + pref cleanup).
     _state = readLegacySyncStateFromPrefs().state;
-    rebuildSerializedCache(_state);
   }
   return _state;
 }
@@ -760,15 +872,10 @@ function updateStateField<K extends SyncStateField>(
   value: SyncStateFileData[K],
 ): void {
   const state = ensureStateSync();
-  const nextJson = JSON.stringify(value);
   if (!_initialized) {
     _preInitTouchedFields.add(field);
   }
-  if (_lastFieldJson[field] === nextJson) {
-    return;
-  }
   state[field] = value;
-  _lastFieldJson[field] = nextJson;
   schedulePersist();
 }
 
@@ -827,7 +934,6 @@ export async function initSyncState(): Promise<void> {
       const { state: initialState } = mergeLivePendingMutations(baseState);
       if (gen !== _generation) return;
       _state = initialState;
-      rebuildSerializedCache(initialState);
       _preInitTouchedFields.clear();
 
       const snapshotJson = JSON.stringify(initialState);
@@ -840,6 +946,7 @@ export async function initSyncState(): Promise<void> {
       }
 
       if (gen !== _generation) return;
+      if (writeOk) _writtenJson = snapshotJson;
       const hadMidWriteMutations = _preInitTouchedFields.size > 0;
       _preInitTouchedFields.clear();
       _initialized = true;
@@ -881,7 +988,7 @@ export async function initSyncState(): Promise<void> {
           const { state: loaded, hadPending } =
             mergeLivePendingMutations(diskState);
           _state = loaded;
-          rebuildSerializedCache(loaded);
+          _writtenJson = raw;
           _preInitTouchedFields.clear();
           _initialized = true;
           // Clear any leftover legacy prefs from an interrupted prior migration
@@ -960,7 +1067,6 @@ export async function initSyncState(): Promise<void> {
     if (gen !== _generation) return;
     const { state: loaded } = mergeLivePendingMutations(legacy.state);
     _state = loaded;
-    rebuildSerializedCache(loaded);
     _preInitTouchedFields.clear();
     _initialized = true;
   })();
@@ -983,14 +1089,7 @@ export async function flushSyncState(): Promise<void> {
   if (!_initialized) {
     await initSyncState();
   }
-  _writeScheduled = false;
-  const gen = _generation;
-  if (_writeInFlight) {
-    await _writeInFlight;
-  }
-  if (_dirty && gen === _generation) {
-    await drainPersistQueue(gen);
-  }
+  await drainPersistQueue(_generation);
 }
 
 /**
@@ -1005,12 +1104,40 @@ export function resetSyncStateStore(): void {
   _dirty = false;
   _writeScheduled = false;
   _writeInFlight = null;
-  _lastFieldJson = {};
+  _lastWriteAt = 0;
+  _writtenJson = "";
   _preInitTouchedFields.clear();
   _collectionIdToKeyCache.clear();
 }
 
+/**
+ * Forget what was synced with which account and folder, so the next sync
+ * starts as a first sync. Neither Zotero nor miscite is changed.
+ */
+export function clearSyncState(): void {
+  const empty = createEmptySyncState();
+  for (const key of Object.keys(empty) as Array<keyof SyncStateFileData>) {
+    if (key !== "version") updateStateField(key, empty[key]);
+  }
+}
+
 // ── Typed Sync-State Accessors (External JSON Store) ─────────────────
+
+export function getAccountId(): string {
+  return ensureStateSync().accountId;
+}
+
+export function setAccountId(value: string): void {
+  updateStateField("accountId", value);
+}
+
+export function getRootCollectionKey(): string {
+  return ensureStateSync().rootCollectionKey;
+}
+
+export function setRootCollectionKey(value: string): void {
+  updateStateField("rootCollectionKey", normalizeZoteroKey(value));
+}
 
 export function getLastSyncTime(): string {
   return ensureStateSync().lastSyncTime;
@@ -1056,18 +1183,7 @@ export function setKeyMap(key: KeyMapPref, map: KeyMap): void {
 }
 
 export function getFileKeyMap(): FileKeyMap {
-  const src = ensureStateSync().fileKeyMap;
-  const out: FileKeyMap = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (typeof v === "string") {
-      out[k] = v;
-    } else {
-      out[k] = v.extraKeys
-        ? { key: v.key, sha256: v.sha256 ?? null, extraKeys: [...v.extraKeys] }
-        : { key: v.key, sha256: v.sha256 ?? null };
-    }
-  }
-  return out;
+  return { ...ensureStateSync().fileKeyMap };
 }
 
 export function setFileKeyMap(map: FileKeyMap): void {
@@ -1115,12 +1231,26 @@ export function getFileEntrySha256(
     : null;
 }
 
-export function getNoteKeyMap(): Record<string, string> {
-  return { ...ensureStateSync().noteKeyMap };
+/** The miscite item that has this file, if the entry knows it. */
+export function getFileEntryItemId(
+  entry: FileKeyMapEntry | undefined,
+): number | undefined {
+  return typeof entry === "object" ? entry.itemId : undefined;
 }
 
-export function setNoteKeyMap(map: Record<string, string>): void {
-  updateStateField("noteKeyMap", normalizeNoteKeyMapValue(map));
+/** The same entry for these attachments only (at least one). */
+export function withFileEntryKeys(
+  entry: FileKeyMapEntry | undefined,
+  keys: string[],
+): FileKeyMapRecord {
+  const [key, ...extraKeys] = keys;
+  const itemId = getFileEntryItemId(entry);
+  return {
+    key,
+    sha256: getFileEntrySha256(entry),
+    ...(extraKeys.length > 0 && { extraKeys }),
+    ...(itemId && { itemId }),
+  };
 }
 
 export function getCollectionMetaMap(): CollectionMetaMap {
@@ -1136,14 +1266,16 @@ export function setCollectionMetaMap(map: CollectionMetaMap): void {
   updateStateField("collectionMetaMap", normalizeCollectionMetaMapValue(map));
 }
 
-export function getItemSyncSnapshot(): ItemSyncSnapshotMap {
-  const src = ensureStateSync().itemSyncSnapshot;
+export function getItemSyncSnapshot(
+  field: "itemSyncSnapshot" | "unansweredItems" = "itemSyncSnapshot",
+): ItemSyncSnapshotMap {
+  const src = ensureStateSync()[field];
   const out: ItemSyncSnapshotMap = {};
   for (const [k, v] of Object.entries(src)) {
     out[k] = {
       ...v,
       collectionIds: [...v.collectionIds],
-      populatedFields: [...v.populatedFields],
+      localFields: { ...v.localFields },
     };
   }
   return out;
@@ -1151,6 +1283,14 @@ export function getItemSyncSnapshot(): ItemSyncSnapshotMap {
 
 export function setItemSyncSnapshot(map: ItemSyncSnapshotMap): void {
   updateStateField("itemSyncSnapshot", normalizeItemSyncSnapshotValue(map));
+}
+
+export function getUnansweredItems(): ItemSyncSnapshotMap {
+  return getItemSyncSnapshot("unansweredItems");
+}
+
+export function setUnansweredItems(map: ItemSyncSnapshotMap): void {
+  updateStateField("unansweredItems", normalizeItemSyncSnapshotValue(map));
 }
 
 export function getCollectionSyncSnapshot(): CollectionSyncSnapshotMap {
@@ -1187,6 +1327,22 @@ export function setPendingZoteroColKeys(map: Record<string, string>): void {
   updateStateField("pendingZoteroColKeys", normalizeNormalizedKeyRecord(map));
 }
 
+export function getArrivedCollectionIds(): number[] {
+  return [...ensureStateSync().arrivedCollectionIds];
+}
+
+export function setArrivedCollectionIds(ids: number[]): void {
+  updateStateField("arrivedCollectionIds", normalizeRetryPullIdsValue(ids));
+}
+
+export function isSyncOpen(): boolean {
+  return ensureStateSync().isSyncOpen;
+}
+
+export function setSyncOpen(isOpen: boolean): void {
+  updateStateField("isSyncOpen", isOpen);
+}
+
 export function getDeferredConflictKeys(): DeferredConflictMap {
   const src = ensureStateSync().deferredConflictKeys;
   const out: DeferredConflictMap = {};
@@ -1208,7 +1364,31 @@ export function getRestoredItemKeys(): string[] {
 }
 
 export function setRestoredItemKeys(keys: string[]): void {
-  updateStateField("restoredItemKeys", normalizeRestoredItemKeysValue(keys));
+  updateStateField("restoredItemKeys", normalizeRestoredKeysValue(keys));
+}
+
+export function getRestoredCollectionKeys(): string[] {
+  return [...ensureStateSync().restoredCollectionKeys];
+}
+
+export function setRestoredCollectionKeys(keys: string[]): void {
+  updateStateField("restoredCollectionKeys", normalizeRestoredKeysValue(keys));
+}
+
+export function getRemovedItemKeys(): string[] {
+  return [...ensureStateSync().removedItemKeys];
+}
+
+export function setRemovedItemKeys(keys: string[]): void {
+  updateStateField("removedItemKeys", normalizeRestoredKeysValue(keys));
+}
+
+export function getHeldDeletes(): HeldDeletes {
+  return { ...ensureStateSync().heldDeletes };
+}
+
+export function setHeldDeletes(map: HeldDeletes): void {
+  updateStateField("heldDeletes", normalizeHeldDeletesValue(map));
 }
 
 export function getDirtyCollectionItemTimes(): Record<string, number> {
@@ -1343,17 +1523,6 @@ function extractKeyFromExtraData(extra: unknown): string | undefined {
   return undefined;
 }
 
-function isOldDeletedInExtraData(extra: unknown): boolean {
-  if (!extra || typeof extra !== "object") return false;
-  const obj = extra as {
-    old?: {
-      deleted?: unknown;
-      primary?: { deleted?: unknown };
-    };
-  };
-  return Boolean(obj.old?.deleted || obj.old?.primary?.deleted);
-}
-
 function isOldAttachmentInExtraData(extra: unknown): boolean {
   if (!extra || typeof extra !== "object") return false;
   const obj = extra as {
@@ -1393,10 +1562,35 @@ function isCollectionUnderRoot(
   return false;
 }
 
+/** Tells whether a collection is miscite.review or sits below it. */
+function makeUnderRootCheck(): (colId: number) => boolean {
+  const rootColId = (getPref("rootCollectionId") as number) || 0;
+  const rootCol = rootColId > 0 ? Zotero.Collections.get(rootColId) : null;
+  const rootColKey = rootCol?.key ?? null;
+  const libraryID =
+    rootCol?.libraryID ??
+    (typeof Zotero !== "undefined" ? Zotero.Libraries.userLibraryID : 1);
+  const cache = new Map<number, boolean>();
+  return (colId) => {
+    let underRoot = cache.get(colId);
+    if (underRoot === undefined) {
+      underRoot = isCollectionUnderRoot(
+        colId,
+        rootColId,
+        rootColKey,
+        libraryID,
+      );
+      cache.set(colId, underRoot);
+    }
+    return underRoot;
+  };
+}
+
 /**
  * Process Zotero Notifier delete/trash/modify/collection-item events and append
  * deduplicated entries to persistent queues (`deleteQueue`,
- * `dirtyCollectionItemKeys`, `dirtyCollectionItemTimes`, `restoredItemKeys`).
+ * `dirtyCollectionItemKeys`, `dirtyCollectionItemTimes`, `restoredItemKeys`,
+ * `restoredCollectionKeys`).
  * Reverse keymaps are constructed lazily at most once per notify() invocation
  * so bulk notifications stay O(N + M) instead of O(N * M).
  */
@@ -1410,6 +1604,13 @@ export function handleDeleteNotification(
     return;
   }
 
+  // An item or folder that the user puts into miscite.review, edits there or
+  // takes out of the Trash may have been deleted on the server before. Only
+  // those keys may be recreated there (`allow_resurrect`). What Zotero Sync
+  // writes does not count: a second computer that lags behind would undo the
+  // delete.
+  const fromZoteroSync = Boolean(extraData?.skipAutoSync);
+
   // Track collection membership changes (`collection-item` add/remove).
   // In Zotero Desktop, adding/removing an item from a collection does NOT
   // bump `item.dateModified`, so we record the affected item keys & timestamps
@@ -1421,17 +1622,11 @@ export function handleDeleteNotification(
     const now = Date.now();
     let dirtyChanged = false;
     let timesChanged = false;
+    const addedKeys: string[] = [];
     let itemReverseMap: Record<string, string> | null = null;
     const getItemReverseMap = (): Record<string, string> =>
       (itemReverseMap ??= buildReverseMap("itemKeyMap"));
-
-    const rootColId = (getPref("rootCollectionId") as number) || 0;
-    const rootCol = rootColId > 0 ? Zotero.Collections.get(rootColId) : null;
-    const rootColKey = rootCol?.key ?? null;
-    const libraryID =
-      rootCol?.libraryID ??
-      (typeof Zotero !== "undefined" ? Zotero.Libraries.userLibraryID : 1);
-    const colScopeCache = new Map<number, boolean>();
+    const isUnderRoot = makeUnderRootCheck();
 
     for (const rawId of ids) {
       let colId: number | null = null;
@@ -1465,18 +1660,9 @@ export function handleDeleteNotification(
       let relevant = Boolean(
         rev[zItem.key] || rev[normalizeZoteroKey(zItem.key)],
       );
-      if (!relevant && colId !== null) {
-        let underRoot = colScopeCache.get(colId);
-        if (underRoot === undefined) {
-          underRoot = isCollectionUnderRoot(
-            colId,
-            rootColId,
-            rootColKey,
-            libraryID,
-          );
-          colScopeCache.set(colId, underRoot);
-        }
-        relevant = underRoot;
+      if (!relevant && colId !== null && isUnderRoot(colId)) {
+        relevant = true;
+        if (event === "add" && !fromZoteroSync) addedKeys.push(zItem.key);
       }
       if (relevant) {
         if (!dirtySet.has(zItem.key)) {
@@ -1495,37 +1681,63 @@ export function handleDeleteNotification(
     if (timesChanged) {
       setDirtyCollectionItemTimes(dirtyTimes);
     }
+    if (addedKeys.length > 0) {
+      setRestoredItemKeys([...getRestoredItemKeys(), ...addedKeys]);
+    }
     return;
   }
 
-  // Track explicit local restores from Trash so only genuinely restored items
-  // pass `allow_resurrect: true` to POST /items (never stale copies on a
-  // lagging second computer).
+  if (event === "modify" && type === "collection") {
+    if (fromZoteroSync) return;
+    const isUnderRoot = makeUnderRootCheck();
+    const mapped = buildReverseMap("collectionKeyMap");
+    const times = getDirtyCollectionItemTimes();
+    const keys: string[] = [];
+    for (const id of ids) {
+      const col = Zotero.Collections.get(id as number);
+      if (!col || (col as any).deleted || !isUnderRoot(col.id)) continue;
+      const key = normalizeZoteroKey(col.key);
+      if (!key || mapped[key]) continue;
+      keys.push(key);
+      times[key] = Date.now();
+    }
+    if (keys.length > 0) {
+      setRestoredCollectionKeys([...getRestoredCollectionKeys(), ...keys]);
+      setDirtyCollectionItemTimes(times);
+    }
+    return;
+  }
+
+  // Zotero's `modify` event does not say whether an item came from the Trash,
+  // so every live, unmapped item inside miscite.review counts as brought back.
   if (event === "modify" && type === "item") {
+    const isUnderRoot = makeUnderRootCheck();
     let deleteQueue: DeleteQueueEntry[] | null = null;
     let queuedItemIds: Set<string> | null = null;
     let itemReverseMap: Record<string, string> | null = null;
     let restoredKeys: string[] | null = null;
     let restoredSet: Set<string> | null = null;
+    let dirtyTimes: Record<string, number> | null = null;
     let queueChanged = false;
     let restoredChanged = false;
+    let timesChanged = false;
 
     for (const id of ids) {
-      const extra = extraData?.[String(id)];
-      const oldWasDeleted = isOldDeletedInExtraData(extra);
-      if (!oldWasDeleted) {
-        deleteQueue ??= getDeleteQueue();
-        if (deleteQueue.length === 0) continue;
-      }
       let zItem: Zotero.Item | undefined;
+      let userTouched: boolean;
       try {
         zItem = Zotero.Items.get(id as number);
+        userTouched =
+          !fromZoteroSync &&
+          Boolean(zItem?.isRegularItem()) &&
+          zItem.getCollections().some(isUnderRoot);
       } catch {
         continue;
       }
       if (!zItem || zItem.deleted || !zItem.key) continue;
 
       deleteQueue ??= getDeleteQueue();
+      if (!userTouched && deleteQueue.length === 0) continue;
       queuedItemIds ??= new Set(
         deleteQueue.filter((e) => e.type === "item").map((e) => e.id),
       );
@@ -1543,7 +1755,7 @@ export function handleDeleteNotification(
         queueChanged = true;
       }
 
-      if (oldWasDeleted || wasQueuedDelete) {
+      if (wasQueuedDelete || (userTouched && !mapKey)) {
         restoredKeys ??= getRestoredItemKeys();
         restoredSet ??= new Set(restoredKeys);
         const normKey = normalizeZoteroKey(zItem.key);
@@ -1553,6 +1765,14 @@ export function handleDeleteNotification(
           restoredChanged = true;
         }
       }
+      if (userTouched && !mapKey) {
+        // Added here, not sent yet, and still wanted
+        dirtyTimes ??= getDirtyCollectionItemTimes();
+        if (dirtyTimes[zItem.key]) {
+          dirtyTimes[zItem.key] = Date.now();
+          timesChanged = true;
+        }
+      }
     }
 
     if (queueChanged && deleteQueue) {
@@ -1560,6 +1780,9 @@ export function handleDeleteNotification(
     }
     if (restoredChanged && restoredKeys) {
       setRestoredItemKeys(restoredKeys);
+    }
+    if (timesChanged && dirtyTimes) {
+      setDirtyCollectionItemTimes(dirtyTimes);
     }
     return;
   }
@@ -1604,6 +1827,7 @@ export function handleDeleteNotification(
     queued.add(queueKey);
     changed = true;
   };
+  const removedKeys = new Set<string>();
 
   for (const id of ids) {
     if (type === "item") {
@@ -1625,6 +1849,7 @@ export function handleDeleteNotification(
       }
       if (zoteroKey) {
         const normKey = normalizeZoteroKey(zoteroKey);
+        removedKeys.add(normKey);
         const fRev = getFileReverseMap();
         const iRev = getItemReverseMap();
         const fileMatch = fRev[zoteroKey] || fRev[normKey];
@@ -1642,19 +1867,32 @@ export function handleDeleteNotification(
       // OR legacy numeric collectionID.
       const extra = extraData?.[String(id)];
       const numId = typeof id === "number" ? id : parseInt(String(id), 10);
+      const inTrash = event === "trash" && Zotero.Collections.get(numId);
       const colKey =
         extractKeyFromExtraData(extra) ||
+        (inTrash && inTrash.key) ||
         (!isNaN(numId) ? getCachedCollectionKeyById(numId) : undefined);
       const cRev = getCollectionReverseMap();
       const matchKey =
         (colKey
           ? cRev[colKey] || cRev[normalizeZoteroKey(colKey)]
           : undefined) || cRev[String(id)];
-      if (matchKey) enqueue("collection", matchKey);
+      if (matchKey) {
+        enqueue("collection", matchKey);
+      } else if (inTrash && makeUnderRootCheck()(numId)) {
+        // Not on miscite yet, but it may have references that are
+        enqueue("collection", normalizeZoteroKey(inTrash.key));
+      }
     }
   }
 
   if (changed) {
     setDeleteQueue(deleteQueue);
+  }
+  // Not wanted back any more, whatever the user did with it before
+  const restoredKeys = getRestoredItemKeys();
+  const stillWanted = restoredKeys.filter((key) => !removedKeys.has(key));
+  if (stillWanted.length < restoredKeys.length) {
+    setRestoredItemKeys(stillWanted);
   }
 }

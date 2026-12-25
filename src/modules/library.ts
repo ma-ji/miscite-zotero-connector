@@ -148,6 +148,38 @@ export async function reconcileRootCollections(
 }
 
 /**
+ * Look for the miscite.review folder of the last sync without creating one.
+ * A folder that is in the Trash or gone must never read as "the user removed
+ * every reference", so the caller has to ask before it goes on.
+ */
+export function findSyncedRoot(
+  libraryID: number,
+  lastRootKey: string,
+): "ok" | "replaced" | "trashed" | "missing" {
+  const byKey = lastRootKey
+    ? Zotero.Collections.getByLibraryAndKey(libraryID, lastRootKey)
+    : null;
+  const collections = Zotero.Collections.getByLibrary(libraryID, true);
+  if (collections.some(_isTopLevelRootCandidate)) {
+    return lastRootKey && !byKey ? "replaced" : "ok";
+  }
+
+  // The user may have renamed the folder or moved it into another one. Prefer
+  // the key: in a replaced database the numeric ID can be any other folder.
+  const cachedId = getPref("rootCollectionId") || 0;
+  const known =
+    byKey ||
+    (!lastRootKey && cachedId > 0 ? Zotero.Collections.get(cachedId) : null);
+  if (!known) {
+    setPref("rootCollectionId", 0);
+    return "missing";
+  }
+  if (_isCollectionDeleted(known)) return "trashed";
+  setPref("rootCollectionId", known.id);
+  return "ok";
+}
+
+/**
  * Get the library ID for syncing.
  * Always returns the user's personal library and reconciles duplicate roots.
  */

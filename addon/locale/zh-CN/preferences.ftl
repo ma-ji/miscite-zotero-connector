@@ -1,5 +1,8 @@
 pref-title = miscite 连接器设置
 pref-api-token = API 密钥
+pref-api-token-help = 请在 miscite 账户的 API Tokens 中创建密钥并粘贴到此处。几秒钟后将自动开始首次同步。
+pref-open-account =
+    .label = 打开 miscite 账户
 pref-test-connection =
     .label = 测试连接
 pref-auto-sync-enabled =
@@ -11,4 +14,5 @@ pref-sync-now =
     .label = 立即同步
 pref-full-resync =
     .label = 完整重新同步
+pref-sync-help = “立即同步”只交换有变化的内容。“完整重新同步”会重新比较全部内容，适用于某一侧缺少内容的情况。如需停止同步，请关闭自动同步或删除密钥，您的文献仍会保留在 Zotero 和 miscite 中。
 pref-help = { $name } v{ $version }，构建于 { $time }

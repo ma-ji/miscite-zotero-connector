@@ -1,22 +1,44 @@
 import { config } from "../package.json";
 import type { CancellableTimer } from "./addon";
 import { extractHttpStatus } from "./modules/miscite-api";
-import { SyncEngine } from "./modules/sync-engine";
+import { isZoteroSyncRunning, SyncEngine } from "./modules/sync-engine";
+import {
+  createSyncPrompts,
+  describeFailedSync,
+  describeSync,
+  hasNewDuplicates,
+  isNews,
+} from "./modules/sync-messages";
 import {
   flushSyncState,
+  getLastSyncStatus,
   handleDeleteNotification,
   initSyncState,
   setLastSyncStatus,
+  type LastSyncStatus,
 } from "./modules/sync-state";
-import { getPref, setPref } from "./utils/prefs";
+import { getPref } from "./utils/prefs";
 import { initLocale, getString } from "./utils/locale";
 import { createZToolkit } from "./utils/ztoolkit";
 import { registerPrefsScripts } from "./modules/preferences";
+
+/** Long enough to finish typing or pasting an API token. */
+const NEW_TOKEN_SYNC_DELAY_MS = 10_000;
+
+interface SyncRequest {
+  /** The user started this sync: always report back, and ask if need be. */
+  forceNotify?: boolean;
+  fullResync?: boolean;
+  deferCount?: number;
+  /** Settings window that the user clicked in. */
+  window?: Window;
+}
 
 let syncEngine: SyncEngine | null = null;
 let notifierID: string | false = false;
 let prefObserverIDs: symbol[] = [];
 let syncInProgress = false;
+let syncedItemCount = 0;
 let consecutiveAuthFailures = 0;
 
 type SyncStateListener = () => void;
@@ -24,6 +46,11 @@ const syncStateListeners = new Set<SyncStateListener>();
 
 export function isSyncInProgress(): boolean {
   return syncInProgress;
+}
+
+/** Number of references that the running sync has handled so far. */
+export function getSyncedItemCount(): number {
+  return syncedItemCount;
 }
 
 export function subscribeSyncState(listener: SyncStateListener): () => void {
@@ -155,7 +182,13 @@ async function onStartup() {
     ),
     Zotero.Prefs.registerObserver(
       `${config.prefsPrefix}.apiToken`,
-      () => _setupAutoSync(),
+      () => {
+        _setupAutoSync();
+        // Do not keep a new user waiting for the first interval to pass.
+        if (getPref("autoSyncEnabled") && _getTrimmedToken()) {
+          _scheduleSync(NEW_TOKEN_SYNC_DELAY_MS);
+        }
+      },
       true,
     ),
   );
@@ -169,14 +202,7 @@ async function onStartup() {
   // Run an initial sync shortly after startup (if auto-sync is enabled
   // and an API token is configured).
   if (getPref("autoSyncEnabled") && _getTrimmedToken()) {
-    addon.data.startupTimer = createBackgroundTimer(
-      () => {
-        addon.data.startupTimer = null;
-        _triggerSync();
-      },
-      5000,
-      false,
-    );
+    _scheduleSync(5000);
   }
 }
 
@@ -251,10 +277,10 @@ async function onPrefsEvent(type: string, data: { [key: string]: any }) {
       registerPrefsScripts(data.window);
       break;
     case "sync":
-      await _triggerSync({ forceNotify: true });
+      await _triggerSync({ forceNotify: true, window: data.window });
       break;
     case "fullSync":
-      await _resetAndSync();
+      await _resetAndSync(data.window);
       break;
     default:
       return;
@@ -291,20 +317,20 @@ function _setupAutoSync(): void {
   }
 }
 
-function _isZoteroBuiltInSyncRunning(): boolean {
-  try {
-    const syncObj = (
-      Zotero as unknown as {
-        Sync?: { Runner?: { syncInProgress?: boolean } };
-      }
-    ).Sync;
-    return Boolean(syncObj?.Runner?.syncInProgress);
-  } catch {
-    return false;
-  }
+/** Run one sync after a delay. A later call replaces an earlier one. */
+function _scheduleSync(delayMs: number, request: SyncRequest = {}): void {
+  cancelTimer(addon.data.startupTimer, false);
+  addon.data.startupTimer = createBackgroundTimer(
+    () => {
+      addon.data.startupTimer = null;
+      _triggerSync(request);
+    },
+    delayMs,
+    false,
+  );
 }
 
-async function _resetAndSync(): Promise<void> {
+async function _resetAndSync(window?: Window): Promise<void> {
   if (syncInProgress) {
     ztoolkit.log("Sync already in progress; skipping Full Re-sync.");
     _showToast(getString("sync-already-running"), 4000);
@@ -318,7 +344,7 @@ async function _resetAndSync(): Promise<void> {
     "Starting safe Full Re-sync (preserving keymaps, 3-way snapshots & pending local deletes)...",
   );
   await flushSyncState();
-  await _triggerSync({ forceNotify: true, fullResync: true });
+  await _triggerSync({ forceNotify: true, fullResync: true, window });
   await flushSyncState();
 }
 
@@ -345,13 +371,7 @@ function _showToast(text: string, closeMs: number): void {
   showToast(text, closeMs);
 }
 
-async function _triggerSync(
-  opts: {
-    forceNotify?: boolean;
-    fullResync?: boolean;
-    deferCount?: number;
-  } = {},
-): Promise<void> {
+async function _triggerSync(opts: SyncRequest = {}): Promise<void> {
   if (!syncEngine) return;
   if (!_getTrimmedToken()) {
     ztoolkit.log("API token is not configured; skipping sync.");
@@ -370,102 +390,86 @@ async function _triggerSync(
   // Avoid racing with Zotero's built-in Sync on background/startup triggers
   // (defer up to 4 times x 15s = 60s so Zotero Sync settles first).
   const deferCount = opts.deferCount ?? 0;
-  if (!opts.forceNotify && _isZoteroBuiltInSyncRunning() && deferCount < 4) {
+  if (!opts.forceNotify && isZoteroSyncRunning() && deferCount < 4) {
     ztoolkit.log(
       `Zotero Sync in progress; deferring miscite sync by 15s` +
         ` (attempt ${deferCount + 1}/4)`,
     );
-    cancelTimer(addon.data.startupTimer, false);
-    addon.data.startupTimer = createBackgroundTimer(
-      () => {
-        addon.data.startupTimer = null;
-        _triggerSync({ ...opts, deferCount: deferCount + 1 });
-      },
-      15_000,
-      false,
-    );
+    _scheduleSync(15_000, { ...opts, deferCount: deferCount + 1 });
     return;
   }
   syncInProgress = true;
+  syncedItemCount = 0;
   notifySyncStateListeners();
+  const previous = getLastSyncStatus();
+  let status: LastSyncStatus;
   try {
     ztoolkit.log(
       opts.fullResync ? "Starting safe Full Re-sync..." : "Starting sync...",
     );
     const result = await syncEngine.sync(undefined, {
       fullResync: Boolean(opts.fullResync),
+      prompts: opts.forceNotify ? createSyncPrompts(opts.window) : undefined,
+      onProgress: (count) => {
+        syncedItemCount = count;
+        notifySyncStateListeners();
+      },
     });
     consecutiveAuthFailures = 0; // reset on success
-    setLastSyncStatus({
+    // Auto-sync may have stopped on a rejected token that works again.
+    if (syncEngine && !addon.data.syncTimer) _setupAutoSync();
+    status = {
       at: new Date().toISOString(),
       ok: result.errors === 0,
       created: result.created,
       updated: result.updated,
       deleted: result.deleted,
       errors: result.errors,
-    });
+      failedTitles: result.failedTitles.slice(0, 3),
+      held: result.heldDeletes,
+      awaited: result.awaitedItems,
+      awaitedDeletes: result.awaitedDeletes,
+      duplicates: result.duplicateTitles.length,
+      duplicateTitles: result.duplicateTitles.slice(0, 3),
+    };
     ztoolkit.log(
       `Sync complete: ${result.created} created, ` +
         `${result.updated} updated, ` +
         `${result.deleted} deleted` +
         (result.errors > 0 ? `, ${result.errors} errors` : ""),
     );
-    const notify = opts.forceNotify || getPref("showSyncNotifications");
-    if (notify) {
-      const msg =
-        result.errors > 0
-          ? getString("sync-complete-with-errors", {
-              args: {
-                created: result.created,
-                updated: result.updated,
-                deleted: result.deleted,
-                errors: result.errors,
-              },
-            })
-          : getString("sync-complete", {
-              args: {
-                created: result.created,
-                updated: result.updated,
-                deleted: result.deleted,
-              },
-            });
-      _showToast(msg, result.errors > 0 ? 6000 : 4000);
-    }
   } catch (err: any) {
     Zotero.logError(err instanceof Error ? err : new Error(String(err)));
-    const errText = err instanceof Error ? err.message : String(err);
-    setLastSyncStatus({
-      at: new Date().toISOString(),
+    status = {
+      at: previous?.at ?? "",
       ok: false,
       created: 0,
       updated: 0,
       deleted: 0,
       errors: 1,
-      message: errText,
-    });
+      message: describeFailedSync(err),
+    };
 
     // Only HTTP 401 indicates an invalid/expired API token (403 indicates a
     // resource permission error such as attempting to modify a system folder).
-    const status = extractHttpStatus(err);
-    if (status === 401) {
-      consecutiveAuthFailures++;
-      if (consecutiveAuthFailures >= 3) {
-        ztoolkit.log(
-          "Disabling auto-sync after repeated 401 auth failures." +
-            " Check your API token in settings.",
-        );
-        setPref("autoSyncEnabled", false);
-        _setupAutoSync();
-      }
-    }
-
-    const notify = opts.forceNotify || getPref("showSyncNotifications");
-    if (notify) {
-      _showToast(getString("sync-failed", { args: { error: errText } }), 6000);
+    // Stop asking until the token changes or Zotero restarts, but leave the
+    // user's own setting alone: nobody would think of switching it on again.
+    if (extractHttpStatus(err) === 401 && ++consecutiveAuthFailures >= 3) {
+      ztoolkit.log("Pausing auto-sync: the API token was rejected repeatedly.");
+      cancelTimer(addon.data.syncTimer, true);
+      addon.data.syncTimer = null;
     }
   } finally {
     syncInProgress = false;
-    notifySyncStateListeners();
+  }
+  setLastSyncStatus(status);
+  notifySyncStateListeners();
+  if (
+    opts.forceNotify ||
+    (getPref("showSyncNotifications") && isNews(status, previous))
+  ) {
+    const isRead = status.ok && !hasNewDuplicates(status, previous);
+    _showToast(describeSync(status, previous), isRead ? 4000 : 8000);
   }
 }
 

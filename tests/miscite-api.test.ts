@@ -8,7 +8,11 @@ import {
   extractHttpErrorBody,
   parseRetryAfterMs,
 } from "../src/modules/miscite-api";
-import { MockZoteroEnv, makeStrictGeckoXhr } from "./helpers/zotero-mock";
+import {
+  MockZoteroEnv,
+  makeStrictGeckoXhr,
+  type MockHttpHandler,
+} from "./helpers/zotero-mock";
 
 function makeHttpError(
   status: number,
@@ -34,6 +38,16 @@ function makeHttpError(
       name.toLowerCase() === "retry-after" ? (retryAfter ?? null) : null,
   };
   return err;
+}
+
+/** One endpoint has a problem; the account request (`GET /me`) still works. */
+function exceptAccount(
+  handler: () => ReturnType<MockHttpHandler>,
+): MockHttpHandler {
+  return async (_method, url) =>
+    url.endsWith("/me")
+      ? { response: { user_id: "u1", email: "a@b.com" } }
+      : handler();
 }
 
 describe("MisciteApiClient timeouts and retries", () => {
@@ -71,6 +85,34 @@ describe("MisciteApiClient timeouts and retries", () => {
     assert.equal(env.httpCalls[0].options?.timeout, JSON_REQUEST_TIMEOUT_MS);
     assert.equal(env.httpCalls[1].options?.timeout, FILE_REQUEST_TIMEOUT_MS);
     assert.equal(env.httpCalls[2].options?.timeout, FILE_REQUEST_TIMEOUT_MS);
+  });
+
+  it("gives a large file enough time on a slow connection", async () => {
+    env.httpHandler = async () => ({ response: new ArrayBuffer(0) });
+    const api = new MisciteApiClient({ sleep: async () => {} });
+    const size = 50 * 1024 * 1024;
+    await api.downloadFile(7, size);
+    await api.uploadFile(1, "scan.pdf", "", new Uint8Array(size));
+    for (const { options } of env.httpCalls) {
+      const seconds = Number(options?.timeout) / 1000;
+      const mbitPerSecond = (size * 8) / 1e6 / seconds;
+      assert.ok(mbitPerSecond < 1, `needs ${mbitPerSecond} Mbit/s`);
+    }
+  });
+
+  it("turns off Zotero's own hour of retries, so that an outage is reported", async () => {
+    env.httpHandler = async () => {
+      throw makeHttpError(500);
+    };
+    const api = new MisciteApiClient({ sleep: async () => {} });
+    await assert.rejects(api.testConnection());
+    await assert.rejects(api.downloadFile(7));
+    await assert.rejects(api.uploadFile(1, "a.pdf", "", new Uint8Array([1])));
+    assert.equal(env.httpCalls.length, 3);
+    for (const { options } of env.httpCalls) {
+      assert.equal(options?.errorDelayMax, 0);
+      assert.equal(options?.noRetryOnThrottle, true);
+    }
   });
 
   it("retries 429 honoring numeric Retry-After header (clamped to 30s)", async () => {
@@ -137,14 +179,14 @@ describe("MisciteApiClient timeouts and retries", () => {
 
   it("retries GET on 502, 504, and timeout errors, then rethrows after maxRetries", async () => {
     let attempts = 0;
-    env.httpHandler = async () => {
+    env.httpHandler = exceptAccount(async () => {
       attempts++;
       if (attempts === 1) throw makeHttpError(502);
       if (attempts === 2) throw makeHttpError(504);
       const timeoutErr = new Error("Request timed out");
       timeoutErr.name = "TimeoutException";
       throw timeoutErr;
-    };
+    });
 
     const delays: number[] = [];
     const api = new MisciteApiClient({
@@ -162,10 +204,10 @@ describe("MisciteApiClient timeouts and retries", () => {
   it("does NOT retry non-transient 4xx errors (400, 401, 403, 404, 413, 422)", async () => {
     for (const status of [400, 401, 403, 404, 413, 422]) {
       let attempts = 0;
-      env.httpHandler = async () => {
+      env.httpHandler = exceptAccount(async () => {
         attempts++;
         throw makeHttpError(status);
-      };
+      });
       const delays: number[] = [];
       const api = new MisciteApiClient({
         sleep: async (ms) => {
@@ -215,26 +257,65 @@ describe("MisciteApiClient timeouts and retries", () => {
 
     // 502 on POST -> must NOT retry
     let post502Attempts = 0;
-    env.httpHandler = async () => {
+    env.httpHandler = exceptAccount(async () => {
       post502Attempts++;
       throw makeHttpError(502);
-    };
+    });
     await assert.rejects(() => api.createItem({ title: "Test 3" }), /HTTP 502/);
     assert.equal(post502Attempts, 1);
 
     // Timeout on POST -> must NOT retry
     let postTimeoutAttempts = 0;
-    env.httpHandler = async () => {
+    env.httpHandler = exceptAccount(async () => {
       postTimeoutAttempts++;
       const err = new Error("Request timed out");
       err.name = "TimeoutException";
       throw err;
-    };
+    });
     await assert.rejects(
       () => api.createItem({ title: "Test 4" }),
       /timed out/,
     );
     assert.equal(postTimeoutAttempts, 1);
+  });
+
+  it("stops trying for the rest of the sync once the connection or the token is gone", async () => {
+    for (const [failure, tries] of [
+      [Object.assign(new Error("failed"), { status: 0 }), 4], // offline
+      [makeHttpError(401), 1],
+    ] as const) {
+      env.httpCalls = [];
+      env.httpHandler = async () => {
+        throw failure;
+      };
+      const api = new MisciteApiClient({ sleep: async () => {} });
+      await assert.rejects(api.createItem({ title: "One" }));
+      const asked = env.httpCalls.map(({ url }) => url.split("/sync")[1]);
+      assert.deepEqual(asked, ["/items", ...Array(tries).fill("/me")]);
+
+      for (let i = 0; i < 100; i++) {
+        await assert.rejects(api.listItemFiles(i), failure);
+      }
+      assert.equal(env.httpCalls.length, 1 + tries);
+    }
+  });
+
+  it("goes on when only one request is refused or too slow", async () => {
+    for (const failure of [
+      makeHttpError(500),
+      makeHttpError(503),
+      Object.assign(new Error("Request timed out"), {
+        name: "TimeoutException",
+      }),
+    ]) {
+      env.httpHandler = exceptAccount(async () => {
+        throw failure;
+      });
+      const api = new MisciteApiClient({ sleep: async () => {} });
+      await assert.rejects(api.listItemFiles(1));
+      env.httpHandler = async () => ({ response: { data: [] } });
+      assert.deepEqual((await api.listItemFiles(2)).data, []);
+    }
   });
 
   it("trims whitespace from apiToken and short-circuits empty tokens without HTTP calls", async () => {
@@ -304,6 +385,24 @@ describe("MisciteApiClient timeouts and retries", () => {
     assert.ok(env.httpCalls[1].url.includes("include_deleted=true"));
     const createBody = JSON.parse(env.httpCalls[2].options?.body as string);
     assert.equal(createBody.zotero_collection_key, "COLKEY01");
+  });
+
+  it("asks which files were deleted, for at most 500 of them", async () => {
+    const urls: string[] = [];
+    env.httpHandler = async (_method, url) => {
+      urls.push(url.split("/sync")[1]);
+      return { response: { data: [], server_time: "", has_more: false } };
+    };
+    const api = new MisciteApiClient();
+    await api.listItemFiles(1);
+    await api.listItemFiles(2, [12, 13]);
+    await api.listItemFiles(
+      3,
+      Array.from({ length: 501 }, (_, i) => i + 1),
+    );
+    assert.equal(urls[0], "/items/1/files");
+    assert.equal(urls[1], "/items/2/files?known_ids=12,13");
+    assert.ok(urls[2].endsWith(",499,500"));
   });
 
   it("never triggers InvalidStateError on Gecko XHR responseText getter for responseType json or arraybuffer", async () => {

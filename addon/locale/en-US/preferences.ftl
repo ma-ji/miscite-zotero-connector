@@ -1,5 +1,8 @@
 pref-title = miscite Connector Settings
 pref-api-token = API Token
+pref-api-token-help = Create a token in your miscite account under API Tokens and paste it here. The first sync starts a few seconds later.
+pref-open-account =
+    .label = Open miscite Account
 pref-test-connection =
     .label = Test Connection
 pref-auto-sync-enabled =
@@ -11,4 +14,5 @@ pref-sync-now =
     .label = Sync Now
 pref-full-resync =
     .label = Full Re-sync
+pref-sync-help = Sync Now exchanges what has changed. Full Re-sync compares everything again; use it if something is missing on one side. To stop syncing, turn off automatic sync or remove the token. Your references then stay both in Zotero and on miscite.
 pref-help = { $name } v{ $version }, built { $time }
