@@ -1,0 +1,38 @@
+# Gives each release on GitHub the text of its section in CHANGELOG.md: after a release, and
+# when the text changes later.
+name: Release notes
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - CHANGELOG.md
+      - .github/workflows/release-notes.yml
+  workflow_run:
+    workflows:
+      - Release
+    types:
+      - completed
+
+permissions:
+  contents: write
+
+concurrency: release-notes
+
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for tag in $(sed -nE 's/^## (v[0-9]\S*).*/\1/p' CHANGELOG.md); do
+            if ! gh release view "$tag" > /dev/null; then
+              echo "$tag has no release yet"
+              continue
+            fi
+            awk -v tag="$tag" '/^## /{on = $2 == tag; next} on' CHANGELOG.md > notes.md
+            gh release edit "$tag" --notes-file notes.md
+          done

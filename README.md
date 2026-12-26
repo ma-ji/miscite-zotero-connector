@@ -195,7 +195,7 @@ addon/
 
 Releases are automated via GitHub Actions. When a `v*` version tag is pushed, the [release workflow](.github/workflows/release.yml) builds the production XPI, refreshes `update.json` / `update-beta.json` on the `release` GitHub Release (for over-the-air updates in Zotero), and creates the versioned GitHub Release with the XPI and update manifests attached.
 
-To publish a new release:
+To publish a new release, first describe it in [CHANGELOG.md](CHANGELOG.md), in a section named after its tag. The [release notes workflow](.github/workflows/release-notes.yml) makes that section the text of the GitHub Release, also when you correct it later. Then:
 
 ```bash
 npx bumpp
